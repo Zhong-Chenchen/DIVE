@@ -88,7 +88,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--conv-template", default="vicuna_v1")
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--batch-size", type=int, default=1)
-    parser.add_argument("--limit", type=int, default=0, help="limit samples (0: full task)")
+    parser.add_argument(
+        "--limit", type=int, default=None,
+        help="evaluate at most N samples per task (default: full task)",
+    )
     parser.add_argument("--output", default="", help="JSON output path")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument(
@@ -127,6 +130,8 @@ def validate_args(args) -> Tuple[int, int, Tuple[int, ...]]:
         raise ValueError("--tile-ratio must be in [0, 1]")
     if float(args.budget_alpha) < 0.0:
         raise ValueError("--budget-alpha must be non-negative")
+    if args.limit is not None and int(args.limit) < 0:
+        raise ValueError("--limit must be non-negative or omitted")
     levels = parse_levels(args.levels)
     grid_h, grid_w = resolve_grid(args)
     if not args.dry_run and not args.model_path:
@@ -218,7 +223,9 @@ def _dry_run_payload(args) -> dict:
             "grid": [int(grid_h), int(grid_w)],
             "tile_size": int(args.tile_size),
             "tile_ratio": float(args.tile_ratio),
+            "limit": args.limit,
         },
+        "samples_evaluated": 0,
     }
 
     checks: Dict[str, object] = {
@@ -384,6 +391,31 @@ def _collect_metrics(results: dict) -> Dict[str, Dict[str, float]]:
     return metrics
 
 
+def _samples_evaluated(results: dict, limit: Optional[int] = None) -> int:
+    """Actual number of evaluated samples, from lmms-eval's ``n-samples`` block."""
+    if limit is not None and int(limit) == 0:
+        return 0
+    if not isinstance(results, dict):
+        return int(limit) if limit is not None else 0
+    n_samples = results.get("n-samples") or {}
+    result_keys = set((results.get("results") or {}).keys())
+    entries = list(n_samples.items())
+    if result_keys:
+        selected = [(name, info) for name, info in entries if name in result_keys]
+        if selected:
+            entries = selected
+    effective = []
+    for _name, info in entries:
+        if isinstance(info, dict) and "effective" in info:
+            try:
+                effective.append(int(info["effective"]))
+            except (TypeError, ValueError):
+                continue
+    if effective:
+        return int(sum(effective))
+    return int(limit) if limit is not None else 0
+
+
 def run_evaluation(args) -> dict:
     grid_h, grid_w, levels = validate_args(args)
     num_tokens = int(grid_h) * int(grid_w)
@@ -432,7 +464,7 @@ def run_evaluation(args) -> dict:
     results = evaluator.evaluate(
         lm=lm,
         task_dict=task_dict,
-        limit=(int(args.limit) if int(args.limit) > 0 else None),
+        limit=args.limit,
         log_samples=False,
         bootstrap_iters=0,
         cli_args=argparse.Namespace(process_with_media=False),
@@ -471,6 +503,7 @@ def run_evaluation(args) -> dict:
         "weave_layer": int(args.weave_layer),
         "grid": [int(grid_h), int(grid_w)],
         "metrics": _collect_metrics(results),
+        "samples_evaluated": _samples_evaluated(results, args.limit),
         "avg_retained_tokens": float(avg_kept),
         "avg_original_visual_tokens": float(avg_original),
         "compression_ratio": float(1.0 - avg_kept / avg_original) if avg_original else 0.0,

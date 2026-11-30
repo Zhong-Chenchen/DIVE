@@ -162,7 +162,7 @@ batch=1；都不改模型权重。
 | `--tile-size` | `4` | tile 基线 tile 尺寸 |
 | `--tile-ratio` | `0` | >0 时 tile 基线改用 `ratio * H * W` 作为预算 |
 | `--task` | `textvqa_val` | lmms-eval task 名 |
-| `--limit` | `0` | 0 表示全量；冒烟测试用 `--limit 32` |
+| `--limit` | `None` | 默认全量；小样本冒烟用 `--limit 8` |
 | `--output` | 自动 | JSON 输出路径 |
 | `--dry-run` | off | 不加载权重，只做形状/参数校验 |
 
@@ -214,6 +214,12 @@ CUDA_VISIBLE_DEVICES=0 python scripts/run_weave_eval.py \
   --output "results/weave/weave_${TASK}_K${K}.json"
 ```
 
+小样本冒烟测试时，在下面每条命令末尾加上 `--limit 8` 即可（三种方法都生效）：
+
+- 原生：`... --output "results/weave/vanilla_${TASK}_K${K}.json" --limit 8`
+- tile 基线：`... --output "results/weave/tile_${TASK}_K${K}.json" --limit 8`
+- weave：`... --output "results/weave/weave_${TASK}_K${K}.json" --limit 8`
+
 `--tile-ratio 0` 表示 tile 基线也使用 `--budget`；若希望按比例跑基线，可改为
 `--tile-ratio 0.2222`（此时 tile 预算 = `round(0.2222 * 576)`）。
 
@@ -230,6 +236,8 @@ results/weave/weave_textvqa_val_K128.json
 JSON 关键字段：
 
 - `metrics.<task>`：lmms-eval 任务指标（如 `textvqa_val` 的 `accuracy`）；
+- `samples_evaluated`：实际参与评测的样本数；用 `--limit 8` 冒烟时应等于 8，
+  `args.limit` 保留传入的原值；
 - `avg_retained_tokens` / `avg_original_visual_tokens` / `compression_ratio`：
   平均保留 token 数、原始视觉 token 数、压缩率；
 - `peak_gpu_mem_mb`：`torch.cuda.max_memory_allocated()`；
@@ -246,11 +254,11 @@ python scripts/run_weave_eval.py --dry-run --method tile --budget 128
 python scripts/run_weave_eval.py --dry-run --method vanilla --budget 128
 ```
 
-冒烟（每个方法只看 32 条样本，产物同上但指标波动大）：
+冒烟（每个方法只看 8 条样本，产物同上但指标波动大；`samples_evaluated` 应为 8）：
 
 ```bash
 python scripts/run_weave_eval.py --method weave --model-path "$CKPT" \
-  --task textvqa_val --budget 128 --limit 32 \
+  --task textvqa_val --budget 128 --limit 8 \
   --output results/weave/smoke_weave_textvqa_K128.json
 ```
 
