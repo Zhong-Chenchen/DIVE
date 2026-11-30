@@ -297,3 +297,116 @@ VisionXLab/LRS-VQA 或任何外部仓库拷贝代码。
 影响：在上述 task 落地前，第 7 节的三条 209 命令（以及任意 `--task` 取值）只能
 指向仓库现有的通用基准，无法直接产出 MME-RealWorld-RS / LRS-VQA 的指标、压缩率
 与 prefill 时延。
+
+---
+
+## 10. 离线冒烟
+
+两种冒烟都**不访问 HuggingFace Hub、不下载数据集**：模型必须是本地目录，脚本会
+强制 `HF_HUB_OFFLINE=1` / `TRANSFORMERS_OFFLINE=1`，LM/tokenizer 使用
+`local_files_only=True`。**仅设置 `HF_HUB_OFFLINE=1` 不会把 `mm_vision_tower`
+里的 HF 名称变成本地路径**；如果本地 checkpoint 的该字段仍是
+`openai/clip-vit-large-patch14-336` 之类的名称，请追加
+`--vision-tower /path/to/clip-vit-large-patch14-336` 指向本地 CLIP 目录（脚本会
+先覆盖 `mm_vision_tower` 再构造 vision tower）。这两个冒烟只用于验证**管线通畅
+与数值自洽**，**不作为正式基准分数**。
+
+### 10.1 单图前向冒烟（不需要任何数据集）
+
+真实样例图（209 上已存在，不要下载）：
+
+```bash
+cd "$(git rev-parse --show-toplevel)"
+export CKPT=/home/anxiao/Checkpoints/llava-v1.5-7b
+export IMG=/data/zhongchen/Data/item36-20261130/textvqa-smoke/images/003a8ae2ef43b901.jpg
+export Q="what is the brand of this camera?"
+
+# vanilla
+CUDA_VISIBLE_DEVICES=0 python scripts/smoke_forward.py \
+  --model-path "$CKPT" --image "$IMG" --question "$Q" \
+  --method vanilla --budget 128 --max-new-tokens 32 \
+  --output results/weave/smoke_forward_vanilla.json
+
+# tile
+CUDA_VISIBLE_DEVICES=0 python scripts/smoke_forward.py \
+  --model-path "$CKPT" --image "$IMG" --question "$Q" \
+  --method tile --budget 128 --tile-size 4 --max-new-tokens 32 \
+  --output results/weave/smoke_forward_tile.json
+
+# weave
+CUDA_VISIBLE_DEVICES=0 python scripts/smoke_forward.py \
+  --model-path "$CKPT" --image "$IMG" --question "$Q" \
+  --method weave --budget 128 --block-size 4 \
+  --levels fine,medium,coarse --weave-layer 2 \
+  --image-token-start-index 35 --image-token-length 576 \
+  --max-new-tokens 32 \
+  --output results/weave/smoke_forward_weave.json
+```
+
+若 `mm_vision_tower` 不是可用的本地目录，在每条命令后追加
+`--vision-tower /path/to/clip-vit-large-patch14-336`。输出 JSON 指标键：
+`answer`（空答案另有 `answer_empty`）、`retained_tokens`、
+`original_visual_tokens`、`compression_ratio`、`peak_gpu_mem_mb`、
+`prefill_latency_ms`、`level_blocks`（`fine` / `medium` / `coarse` 实际 block 数）。
+
+### 10.2 本地 manifest 冒烟
+
+真实 manifest 是 **JSONL**（一行一个 JSON 对象），字段与 209 一致：
+
+```json
+{"question_id": 34602, "image_id": "003a8ae2ef43b901", "question": "what is the brand of this camera?", "answers": ["nous les gosses", "dakota", "dakota", "nous les gosses", "nikon", "canon", "dakota", "nikon", "canon", "nous les gosses"], "set_name": "val", "image": "/data/zhongchen/Data/item36-20261130/textvqa-smoke/images/003a8ae2ef43b901.jpg", "image_size": [1024, 664]}
+```
+
+`answers` 至少 10 条时使用真实标注口径；顺序与重复必须保留，禁止去重或排序。
+代码也兼容 JSON 数组和旧别名（`image_path`/`img`、`query`/`prompt`、
+`answer`/`gt_answers`），主路径仍是上面的 JSONL；图像只认 `image` 字段，
+可用 `--image-root /other/images` 覆盖镜像前缀（绝对路径取 basename 拼到新根，
+相对路径保留相对结构）。
+
+```bash
+cd "$(git rev-parse --show-toplevel)"
+export CKPT=/home/anxiao/Checkpoints/llava-v1.5-7b
+export MANIFEST=/home/zhongchen/Code/TokenPruning/runs/item36-20261130/textvqa-smoke/manifest.jsonl
+
+# vanilla
+CUDA_VISIBLE_DEVICES=0 python scripts/run_local_manifest.py \
+  --manifest "$MANIFEST" --model-path "$CKPT" --method vanilla \
+  --limit 8 --budget 128 --scoring textvqa \
+  --max-new-tokens 32 \
+  --output results/weave/smoke_manifest_vanilla.json
+
+# tile
+CUDA_VISIBLE_DEVICES=0 python scripts/run_local_manifest.py \
+  --manifest "$MANIFEST" --model-path "$CKPT" --method tile \
+  --limit 8 --budget 128 --scoring textvqa \
+  --tile-size 4 --max-new-tokens 32 \
+  --output results/weave/smoke_manifest_tile.json
+
+# weave
+CUDA_VISIBLE_DEVICES=0 python scripts/run_local_manifest.py \
+  --manifest "$MANIFEST" --model-path "$CKPT" --method weave \
+  --limit 8 --budget 128 --scoring textvqa \
+  --block-size 4 --levels fine,medium,coarse --weave-layer 2 \
+  --image-token-start-index 35 --image-token-length 576 \
+  --max-new-tokens 32 \
+  --output results/weave/smoke_manifest_weave.json
+```
+
+判分默认 `--scoring textvqa`，直接复用
+`llava.eval.m4c_evaluator.TextVQAAccuracyEvaluator`（EvalAI 归一化 + 10 位
+标注者 leave-one-out 共识，单题 0/0.3/0.6/0.9/1）。`--scoring exact` 是归一化
+首个答案精确匹配，`--scoring lenient` 是多答案任一匹配，仅作附加对照。
+输出 JSON 指标键：`samples_evaluated`、`accuracy`（TextVQA 软分均值，0..1）、
+`correct`（满分题数）、`errors`、`avg_retained_tokens`、
+`avg_original_visual_tokens`、`compression_ratio`、`level_blocks_avg`、
+`prefill_latency`，以及逐样本 `results[].score` / `results[].prediction`。
+prompt 只使用 manifest 的 `question`，不注入任何参考答案或 OCR 文本。
+
+### 10.3 dry-run 自检
+
+不加载权重，只验证参数解析、manifest 读取与形状：
+
+```bash
+python scripts/smoke_forward.py --dry-run --method weave --budget 128
+python scripts/run_local_manifest.py --manifest "$MANIFEST" --limit 8 --dry-run
+```
