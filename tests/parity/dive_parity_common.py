@@ -1,39 +1,76 @@
-"""Shared, bit-reproducible synthetic inputs for DIVE parity tests.
+"""Shared, margin-safe synthetic inputs for the DIVE parity tests.
 
 The fixtures in ``tests/parity/fixtures/dive_historical_fixtures.json`` are
-produced by running the historical DART implementation
-(``llava/model/language_model/trace/dive.py``, ``DIVE(TRACE35)``) on exactly the
-tensors built here. To keep the inputs identical on both machines without
-committing tensors, every value is produced with integer arithmetic followed by
-a single IEEE-754 float32 division and multiplication. Those operations are
-correctly rounded, so the same code path yields the same bits on any CPU.
+retained indices produced by the historical implementation on the tensors built
+here. They must survive being compared on a *different machine*, so the inputs
+are engineered instead of random:
 
-Do not replace this with ``torch.randn``: the generator sequence is not part of
-the parity contract and would silently break the fixtures.
+* every visual token inside a selection span is an **axis vector** ``e_k`` of a
+  ``dim``-dimensional space (``dim == span length``), so image-to-image dot
+  products are exactly ``0.0`` or ``1.0`` and no residual cross-talk accumulates
+  in the greedy loop;
+* the text tokens are all the same vector whose components are a **strictly
+  decreasing ramp** (``0.9 .. 0.1``), so the text/image similarity of visual
+  token ``k`` is exactly ``ramp[k] / ||ramp||`` and the top-k ordering has a gap
+  of ``>= 7.8e-4`` between neighbours, i.e. ~4 orders of magnitude above the
+  ~1e-7 float32 noise a different BLAS/``expf`` path can introduce;
+* multi-crop layouts permute the basis index per crop, so each crop has its own
+  ranking and a per-crop budget split is actually observable.
+
+Together this makes the greedy trajectory depend only on comparisons of values
+that are separated by far more than platform noise: the selected set is
+reproducible, not merely "reproducible on the host that generated it". The
+per-input perturbation test in ``test_dive_parity.py`` checks that property on
+every run - if a future input change makes a case noise-sensitive, that test
+fails instead of the fixtures silently rotting.
+
+Note: the no-text cases cannot have separated first-step scores at all, because
+``source_energy_raw`` is the squared norm of an already-normalised vector, i.e.
+exactly ``1.0`` for every token. Those cases keep the axis-vector design (so the
+tie is *exact* and ``argmax`` resolves it by index) and are excluded from the
+perturbation check; see ``TIE_DEGENERATE_CASES``.
 """
 
 DEFAULT_RATIO = 0.778
 DEFAULT_IMAGE_TOKEN_START = 35
-HIDDEN_DIM = 8
+CROP_TOKEN_LENGTH = 576
+
+# Multiplicative steps that are coprime with 576 = 2**6 * 3**2, one per crop.
+_CROP_PERMUTATIONS = (5, 7, 11, 13, 17)
+
+# Cases whose first selection step is an exact tie by construction.
+TIE_DEGENERATE_CASES = ("next_2880_no_text_b320",)
 
 
-def _pattern(num_rows, dim, seed):
-    """Deterministic float32 pattern tensor of shape ``(num_rows, dim)``.
-
-    ``value[r, c] = ((37 r + 101 c + 17 seed) % 997) / 997 * (((29 r + 7 seed) % 101 + 1) / 101)``
-    """
+def _ramp(length):
+    """Strictly decreasing float32 ramp 0.9 .. 0.1 with ``length`` entries."""
     import torch
 
-    rows = torch.arange(num_rows, dtype=torch.int64).unsqueeze(1)
-    cols = torch.arange(dim, dtype=torch.int64).unsqueeze(0)
-    base = (rows * 37 + cols * 101 + seed * 17) % 997
-    scale = (rows * 29 + seed * 7) % 101 + 1
-    values = base.to(torch.float32) / 997.0
-    return values * (scale.to(torch.float32) / 101.0)
+    if length == 1:
+        return torch.tensor([0.9], dtype=torch.float32)
+    step = 0.8 / float(length - 1)
+    return torch.tensor(
+        [0.9 - step * index for index in range(length)], dtype=torch.float32
+    )
 
 
-def make_state(spec):
-    """Build the ``[1, seq_len, hidden]`` hidden state a selector case uses.
+def crop_token_length(spec):
+    return int(spec.get("crop_token_length", CROP_TOKEN_LENGTH))
+
+
+def is_cropwise(spec):
+    crop_len = crop_token_length(spec)
+    img_len = int(spec["img_len"])
+    return img_len > crop_len and img_len % crop_len == 0
+
+
+def basis_dim(spec):
+    """Hidden size of a fixture state: one axis per selectable visual token."""
+    return crop_token_length(spec) if is_cropwise(spec) else int(spec["img_len"])
+
+
+def make_fixture_state(spec):
+    """Build the ``[1, seq_len, dim]`` hidden state a selector case uses.
 
     Row layout matches the eval path: ``prefix`` text rows, ``img_len`` visual
     rows (``image_token_start_index == prefix``), then ``text_suffix`` rows.
@@ -43,9 +80,40 @@ def make_state(spec):
     prefix = int(spec["prefix"])
     img_len = int(spec["img_len"])
     suffix = int(spec["text_suffix"])
-    dim = int(spec.get("hidden_dim", HIDDEN_DIM))
-    state = _pattern(prefix + img_len + suffix, dim, int(spec["seed"]))
-    return state.unsqueeze(0).to(torch.float32)
+    crop_len = crop_token_length(spec)
+    dim = basis_dim(spec)
+    state = torch.zeros(prefix + img_len + suffix, dim, dtype=torch.float32)
+
+    ramp = _ramp(dim)
+    if prefix:
+        state[:prefix] = ramp
+    if suffix:
+        state[prefix + img_len :] = ramp
+
+    if is_cropwise(spec):
+        n_crops = img_len // crop_len
+        for crop in range(n_crops):
+            step = _CROP_PERMUTATIONS[crop % len(_CROP_PERMUTATIONS)]
+            offset = prefix + crop * crop_len
+            for local in range(crop_len):
+                state[offset + local, (local * step) % crop_len] = 1.0
+    else:
+        # Single selection span: one axis per token, in order.
+        state[prefix : prefix + img_len] = torch.eye(img_len, dtype=torch.float32)
+
+    return state.unsqueeze(0)
+
+
+def perturb_state(state, magnitude=1e-5):
+    """Deterministic relative perturbation used to certify score margins."""
+    import torch
+
+    dim = state.shape[-1]
+    index = torch.arange(state.numel(), dtype=torch.int64)
+    sign = torch.where(index % 2 == 0, 1.0, -1.0).to(torch.float32)
+    pattern = ((index * 37) % 101).to(torch.float32) / 101.0
+    noise = (sign * pattern).reshape(state.shape) * magnitude
+    return state + noise
 
 
 def make_dive_config(spec):
@@ -72,10 +140,26 @@ def attach_config(config, dive_config, text_length, config_attr=("DIVE_config",)
     return config
 
 
+def make_tiny_model_state(seq_len, hidden_dim, seed=7):
+    """Deterministic non-degenerate state for forward-path tests.
+
+    Forward tests only assert shapes, cache lengths and determinism inside one
+    process, so they do not need (and are not sensitive to) margin engineering.
+    """
+    import torch
+
+    rows = torch.arange(seq_len, dtype=torch.int64).unsqueeze(1)
+    cols = torch.arange(hidden_dim, dtype=torch.int64).unsqueeze(0)
+    base = (rows * 37 + cols * 101 + seed * 17) % 997
+    scale = (rows * 29 + seed * 7) % 101 + 1
+    values = base.to(torch.float32) / 997.0
+    return (values * (scale.to(torch.float32) / 101.0)).unsqueeze(0)
+
+
 # --------------------------------------------------------------------------- #
 #  Selection cases                                                            #
 #                                                                             #
-#  kind: "global"  -> single-span TRACE-35 selection                          #
+#  kind: "global"   -> single-span TRACE-35 selection                         #
 #        "cropwise" -> paper DIVE crop-wise selection                         #
 #  path: which selector the paper implementation reaches, for documentation.  #
 # --------------------------------------------------------------------------- #
@@ -194,8 +278,10 @@ SELECT_CASES = {
 # --------------------------------------------------------------------------- #
 #  Semantic halo-repair cases                                                 #
 #                                                                             #
-#  Crafted retention orders and task-alignment maps so the swap path, its     #
-#  budget upper-bound gate and the neighbor-count limits are all covered.     #
+#  Crafted retention orders, a task-alignment map with a dominant anchor and a  #
+#  decreasing background (gaps >= 1e-3), and explicit support values, so the    #
+#  swap path, its budget upper-bound gate and the neighbour limits are all      #
+#  covered without relying on float noise.                                      #
 # --------------------------------------------------------------------------- #
 HALO_CASES = {
     "halo_multi_swap_576_k192": {
@@ -257,8 +343,10 @@ def make_halo_inputs(spec):
     keep_count = int(spec["keep_count"])
     anchor = int(spec["anchor"])
     retained_start = int(spec["retained_start"])
+    seed = int(spec["seed"])
 
-    align = _pattern(img_len, 1, int(spec["seed"])).flatten() * 0.1
+    # Decreasing background with a 1e-3 step and a dominant anchor.
+    align = (_ramp(img_len) + 0.1) * (1.0 + 0.001 * float(seed))
     align[anchor] = 4.0
 
     selected_order = torch.arange(

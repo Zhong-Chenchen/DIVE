@@ -24,6 +24,24 @@ token in another crop.
    fast path picks the materialized selector and other geometries the no-dump
    selector.
 
+When the crop-wise path engages for more than one crop the model emits a single
+``logging`` warning per instance, naming the crop count, the crop length, the
+per-crop budget and the ``crop_wise=False`` opt-out. It is a warning rather than
+an info line because it changes what a multi-crop run measures.
+
+Image span versus ``config.text_length``
+----------------------------------------
+``_effective_image_length`` prefers ``last_layer_state.shape[1] -
+config.text_length`` over ``DIVE_config["image_token_length"]``. Eval harnesses
+that set ``text_length`` for LLaVA-NeXT/phi3v-style models therefore report the
+*stitched* span (2880 = 5 x 576) even when the config says 576, so those runs
+take the crop-wise path. Runs that leave ``text_length`` unset (LLaVA-1.5
+scripts) report 576 and keep the single-span TRACE-35 path, i.e. their retained
+indices are unchanged by this file. If both were combined incorrectly, a
+multi-crop layout would silently get one global greedy pass - that is the
+behaviour ``crop_wise=False`` reproduces deliberately and the ``True`` default
+removes.
+
 Optional config keys (``DIVE_config``) in addition to the historical set
 (``K``, ``image_token_start_index``, ``image_token_length``,
 ``max_num_trunction``, ``reduction_ratio``, ``pivot_image_token``,
@@ -34,10 +52,23 @@ Optional config keys (``DIVE_config``) in addition to the historical set
 ``crop_token_length`` (default 576)
     Tokens per visual crop for the crop-wise path.
 ``crop_wise`` (default ``True``)
-    Set to ``False`` to force the pre-parity single-span selection over the
-    whole image span (no per-crop budget split).
+    Only an explicit ``False`` selects the pre-parity single-span selection over
+    the whole image span (no per-crop budget split). ``None`` (an unset value
+    coming from a YAML/JSON template) keeps the paper path, so the branch cannot
+    be disabled by accident.
+
+Known issues
+------------
+KV cache length across the pruning layer: layers before ``K`` cache the
+unpruned key/value length while layers ``>= K`` cache the pruned length (a 3-layer
+probe gives ``[631, 119, 119]`` after prefill and ``[632, 120, 120]`` after one
+decode step). This is pre-existing historical behaviour and is preserved here on
+purpose so the paper numbers stay comparable; it is tracked as a correctness
+issue (Zhong-Chenchen/DIVE#4) rather than fixed in this model-parity change. See
+``KNOWN_ISSUES.md`` in the repository root for the reproduction.
 """
 
+import logging
 import math
 import os
 import time
@@ -59,6 +90,8 @@ from .utils import compute_keep_count
 
 
 _EPS_JIT = 1e-8
+
+logger = logging.getLogger(__name__)
 
 
 @torch.jit.script
@@ -508,6 +541,8 @@ class DIVE(LlamaModel):
                 "three_row_exact_refresh": bool(three_row_exact_refresh),
                 "semantic_halo_swaps": int(halo_swaps),
                 "semantic_support": support_value,
+                "semantic_support_per_crop": [support_value],
+                "semantic_support_statistic": "single_span",
                 "support_gate_open": support_gate_open,
                 "support_gate_policy": "budget_upper_bound",
                 "no_item_sync": True,
@@ -560,9 +595,18 @@ class DIVE(LlamaModel):
             return self._select_tokens_full(config, last_layer_state, any_states)
         return self._select_tokens_no_dump(config, last_layer_state, any_states)
 
+    @staticmethod
+    def _crop_wise_enabled(dive_config) -> bool:
+        """Paper path unless explicitly disabled.
+
+        ``None`` (an unset value from a YAML/JSON template) must not disable the
+        paper path, so only an explicit ``False`` opts out.
+        """
+        return dive_config.get("crop_wise", True) is not False
+
     def _select_tokens(self, config: LlamaConfig, last_layer_state: torch.Tensor, any_states=None):
         """Paper DIVE-35 selection: crop-wise TRACE-35 with a TRACE-35 fallback."""
-        if config.DIVE_config.get("crop_wise", True):
+        if self._crop_wise_enabled(config.DIVE_config):
             return self._select_tokens_cropwise(config, last_layer_state, any_states)
         return self._select_tokens_global(config, last_layer_state, any_states)
 
@@ -597,9 +641,23 @@ class DIVE(LlamaModel):
             return torch.empty(0, device=device, dtype=torch.long)
 
         n_crops = img_len // crop_len
+        assert img_len == n_crops * crop_len, "crop-wise split assumes contiguous whole crops"
         base_keep, remainder = divmod(int(keep_total), n_crops)
         if base_keep <= 0 and remainder <= 0:
             return torch.empty(0, device=device, dtype=torch.long)
+
+        if not getattr(self, "_crop_wise_logged", False):
+            self._crop_wise_logged = True
+            logger.warning(
+                "DIVE crop-wise selection engaged: %d visual tokens split into %d crops of %d "
+                "(%d tokens per crop, remainder %d). This is the paper DIVE(TRACE35) path; "
+                "set DIVE_config['crop_wise']=False to use one global selection instead.",
+                img_len,
+                n_crops,
+                crop_len,
+                base_keep,
+                remainder,
+            )
 
         profile_enabled = bool(dive_config.get("profile_selector", False))
         marks = {}
@@ -708,6 +766,8 @@ class DIVE(LlamaModel):
                 "three_row_exact_refresh": bool(three_row_exact_refresh),
                 "semantic_halo_swaps": int(total_halo_swaps),
                 "semantic_support": max(support_values) if support_values else 0.0,
+                "semantic_support_per_crop": list(support_values),
+                "semantic_support_statistic": "max_over_crops",
                 "support_gate_open": bool(any_support_gate_open),
                 "support_gate_policy": "budget_upper_bound",
                 "no_item_sync": True,
@@ -820,6 +880,8 @@ class DIVE(LlamaModel):
                 "three_row_exact_refresh": bool(three_row_exact_refresh),
                 "semantic_halo_swaps": int(halo_swaps),
                 "semantic_support": support_value,
+                "semantic_support_per_crop": [support_value],
+                "semantic_support_statistic": "single_span",
                 "support_gate_open": support_gate_open,
                 "support_gate_policy": "budget_upper_bound",
                 "no_item_sync": True,
