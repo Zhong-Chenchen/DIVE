@@ -70,7 +70,8 @@ def eval_model(args):
 
     configure_DIVE(model, args)
 
-    questions = json.load(open(os.path.expanduser(args.question_file), "r", encoding="utf-8"))
+    with open(os.path.expanduser(args.question_file), "r", encoding="utf-8") as f:
+        questions = json.load(f)
     questions = get_chunk(questions, args.num_chunks, args.chunk_idx)
     answers_file = os.path.expanduser(args.answers_file)
     answer_dir = os.path.dirname(answers_file)
@@ -86,6 +87,10 @@ def eval_model(args):
         "use_cache": True,
     }
     print(f"[generation] {gen_kwargs} seed={args.seed}")
+    if args.temperature > 0 and args.top_p >= 1.0:
+        print("WARNING: temperature > 0 with top_p >= 1.0 samples from the full "
+              "distribution; results are seed-dependent and not comparable to "
+              "greedy runs. Pass --top_p 0.9 (etc.) or --temperature 0.")
 
     ans_file = open(answers_file, "w", encoding="utf-8")
     for i, line in enumerate(tqdm(questions)):
@@ -159,12 +164,19 @@ if __name__ == "__main__":
     parser.add_argument("--conv-mode", type=str, default="llava_v0")
     parser.add_argument("--num-chunks", type=int, default=1)
     parser.add_argument("--chunk-idx", type=int, default=0)
-    parser.add_argument("--temperature", type=float, default=0.2)
+    parser.add_argument("--temperature", type=float, default=0.0,
+                        help="0.0 (default) = greedy decoding, which is what the eval scripts and the paper use; > 0 enables sampling")
     parser.add_argument("--top_p", type=float, default=1.0)
     parser.add_argument("--num_beams", type=int, default=1)
-    # Historical SQA evaluation in LLaVA used short greedy answers; 16 tokens is
-    # enough for an option letter plus a short rationale.
-    parser.add_argument("--max_new_tokens", type=int, default=16)
+    # Two budgets exist in practice for SQA:
+    #   * upstream LLaVA (haotian-liu/LLaVA) hardcodes 1024 here, and this repo
+    #     matched that before the eval-script fixes;
+    #   * the DART/paper path ran SQA through lmms-eval's scienceqa_img task with
+    #     max_new_tokens=16.
+    # The scripts pass --max_new_tokens explicitly (16 in scripts/v1_5/eval/sqa.sh,
+    # overridable with MAX_NEW_TOKENS=1024) so either history is reproducible.
+    parser.add_argument("--max_new_tokens", type=int, default=16,
+                        help="answer budget; 16 = DART/paper (lmms-eval scienceqa_img), 1024 = upstream LLaVA hardcoded value and this repo's pre-fix behaviour")
     # Greedy decoding (temperature 0) is deterministic, but seeding keeps
     # sampling runs and any nondeterministic kernel behaviour reproducible too.
     parser.add_argument("--seed", type=int, default=0)

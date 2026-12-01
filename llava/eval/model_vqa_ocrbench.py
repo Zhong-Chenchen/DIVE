@@ -55,6 +55,8 @@ def set_seed(seed):
 
 
 def split_list(lst, n):
+    if n < 1:
+        raise ValueError(f"num_workers must be >= 1, got {n}")
     length = len(lst)
     avg = length // n  
     result = []  
@@ -76,7 +78,8 @@ def _get_args():
     parser.add_argument("--model_base", type=str, default=None)
     parser.add_argument("--save_name", type=str, default="llava1_5_7b")
     parser.add_argument("--conv_mode", type=str, default="vicuna_v1")
-    parser.add_argument("--num_workers", type=int, default=8)
+    parser.add_argument("--num_workers", type=int, default=1,
+                        help="must be 1: eval_worker only generates worker 0 while the result assembly expects every worker, so >1 drops samples or crashes")
     parser.add_argument("--temperature", type=float, default=0.0)
     parser.add_argument("--top_p", type=float, default=1.0)
     parser.add_argument("--num_beams", type=int, default=1)
@@ -178,6 +181,14 @@ if __name__=="__main__":
     multiprocessing.set_start_method('spawn')
     args = _get_args()
     set_seed(args.seed)
+
+    if args.num_workers != 1:
+        raise SystemExit(
+            f"ERROR: --num_workers must be 1 (got {args.num_workers}). model_vqa_ocrbench.py "
+            "only runs eval_worker on worker 0 while the result assembly expects every "
+            "worker, so multi-worker runs silently drop samples or crash. Run one process "
+            "per benchmark instead."
+        )
 
     os.makedirs(args.output_folder, exist_ok=True)
 

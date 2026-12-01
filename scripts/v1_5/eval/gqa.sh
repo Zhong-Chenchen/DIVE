@@ -8,6 +8,12 @@
 #   MODEL, MODEL_NAME, DATA_ROOT, OUT_DIR, CUDA_VISIBLE_DEVICES, PYTHON,
 #   REDUCTION_RATIO, MAX_NUM_TRUNCTION, MAX_NEW_TOKENS, TOP_P, NUM_BEAMS, SEED,
 #   NUM_WORKERS, SKIP_EVAL
+#
+# Backward compatibility: on main this script read the output label from
+# `CKPT="llava-v1.5-7b"` and the checkpoint path from `MODEL`. The path is now
+# `MODEL` and the label is `MODEL_NAME`, but a path-free `CKPT` is still accepted
+# as a fallback for the label, so `CKPT=<label> MODEL=<path>` keeps writing to
+# the same answers/<SPLIT>/<label>/ directory as before.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -18,12 +24,20 @@ PYTHON="${PYTHON:-python}"
 
 # --- model / data locations -------------------------------------------------
 MODEL="${MODEL:-YOUR_MODEL_PATH}"
-if [[ -z "${MODEL}" || "${MODEL}" == "YOUR_MODEL_PATH" ]]; then
+if [[ "${MODEL}" == "YOUR_MODEL_PATH" ]]; then
     echo "ERROR: set MODEL to your checkpoint path, e.g." >&2
     echo "  MODEL=liuhaotian/llava-v1.5-7b bash scripts/v1_5/eval/gqa.sh 0.778 128" >&2
     exit 1
 fi
-MODEL_NAME="${MODEL_NAME:-$(basename "${MODEL}")}"
+if [[ -z "${MODEL_NAME:-}" ]]; then
+    # `CKPT` was the label on main (e.g. "llava-v1.5-7b"); a path with a slash is
+    # treated as the model path elsewhere, so do not reuse it as a label.
+    if [[ -n "${CKPT:-}" && "${CKPT}" != */* ]]; then
+        MODEL_NAME="${CKPT}"
+    else
+        MODEL_NAME="$(basename "${MODEL}")"
+    fi
+fi
 DATA_ROOT="${DATA_ROOT:-./playground/data/eval}"
 
 BENCH_DIR="${DATA_ROOT}/gqa"
@@ -31,7 +45,7 @@ SPLIT="llava_gqa_testdev_balanced"
 QUESTIONS="${BENCH_DIR}/${SPLIT}.jsonl"
 IMAGES="${BENCH_DIR}/data/images"
 GQA_DIR="${BENCH_DIR}/data"
-OUT_DIR="${OUT_DIR:-${BENCH_DIR}/answers/${MODEL_NAME}}"
+OUT_DIR="${OUT_DIR:-${BENCH_DIR}/answers/${SPLIT}/${MODEL_NAME}}"
 
 # --- DIVE knobs (positional args kept for backward compatibility) -----------
 REDUCTION_RATIO="${1:-${REDUCTION_RATIO:-0.778}}"
@@ -61,7 +75,7 @@ CHUNKS=${#GPULIST[@]}
 echo "GQA: ${CHUNKS} chunk(s) on GPUs ${gpu_list}"
 
 # Never mix answers from a previous run into this run's merge.
-rm -f "${OUT_DIR}/${SPLIT}"/*.jsonl "${OUT_DIR}/merge.jsonl" 2>/dev/null || true
+rm -f "${OUT_DIR}"/*.jsonl 2>/dev/null || true
 
 pids=()
 for IDX in $(seq 0 $((CHUNKS-1))); do
@@ -69,7 +83,7 @@ for IDX in $(seq 0 $((CHUNKS-1))); do
         --model-path "${MODEL}" \
         --question-file "${QUESTIONS}" \
         --image-folder "${IMAGES}" \
-        --answers-file "${OUT_DIR}/${SPLIT}/${CHUNKS}_${IDX}.jsonl" \
+        --answers-file "${OUT_DIR}/${CHUNKS}_${IDX}.jsonl" \
         --num-chunks "${CHUNKS}" \
         --chunk-idx "${IDX}" \
         --temperature 0 \
@@ -105,7 +119,7 @@ fi
 output_file="${OUT_DIR}/merge.jsonl"
 : > "${output_file}"
 for IDX in $(seq 0 $((CHUNKS-1))); do
-    chunk_file="${OUT_DIR}/${SPLIT}/${CHUNKS}_${IDX}.jsonl"
+    chunk_file="${OUT_DIR}/${CHUNKS}_${IDX}.jsonl"
     if [[ ! -s "${chunk_file}" ]]; then
         echo "ERROR: chunk ${chunk_file} is missing or empty; refusing to merge." >&2
         exit 1

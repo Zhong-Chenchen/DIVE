@@ -17,8 +17,11 @@ cd "${REPO_ROOT}"
 PYTHON="${PYTHON:-python}"
 
 # --- model / data locations -------------------------------------------------
-MODEL="${MODEL:-YOUR_MODEL_PATH}"
-if [[ -z "${MODEL}" || "${MODEL}" == "YOUR_MODEL_PATH" ]]; then
+# `MODEL` is the checkpoint path; on main these scripts used `CKPT=<path>` and
+# `MODEL=<output label>`, so `CKPT` is accepted as a fallback for the path and
+# `MODEL_NAME` replaces the old label.
+MODEL="${MODEL:-${CKPT:-YOUR_MODEL_PATH}}"
+if [[ "${MODEL}" == "YOUR_MODEL_PATH" ]]; then
     echo "ERROR: set MODEL to your checkpoint path, e.g." >&2
     echo "  MODEL=liuhaotian/llava-v1.5-7b bash scripts/v1_5/eval/pope.sh 0.778 128" >&2
     exit 1

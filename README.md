@@ -68,9 +68,16 @@ bash scripts/v1_5/eval/[benchmark].sh [reduction_ratio] [max_num_trunction]
 `MODEL` is required (`MODEL_NAME` defaults to its basename); `DATA_ROOT`
 defaults to `./playground/data/eval`, and `OUT_DIR` can point the answers at a
 per-run directory. The scripts use greedy decoding (`temperature 0`,
-`top_p 1.0`, `num_beams 1`, `seed 0`) and pass an explicit `max_new_tokens` per
-benchmark, so a benchmark run is reproducible from the command line alone. See
-[docs/Evaluation.md](docs/Evaluation.md) for the setting per benchmark, the
+`top_p 1.0`, `num_beams 1`, `seed 0`, which are also the entrypoint defaults
+now) and pass an explicit `max_new_tokens` per benchmark, so a benchmark run is
+reproducible from the command line alone.
+
+The per-benchmark budgets are the DART/paper ones (SQA 16, GQA/MME 16, POPE/
+OCRBench 128, TextVQA/VizWiz 1024) and are overridable with `MAX_NEW_TOKENS`.
+They are not all the same as upstream LLaVA (SQA 1024) or this repo's earlier
+runs (TextVQA/VizWiz 128), so numbers produced with different budgets are not
+directly comparable - use `MAX_NEW_TOKENS=...` to reproduce the older numbers.
+See [docs/Evaluation.md](docs/Evaluation.md) for the per-benchmark table, the
 official scoring servers, and the VizWiz val/test caveat.
 
 ```bash

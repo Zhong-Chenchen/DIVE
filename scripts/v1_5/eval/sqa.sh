@@ -17,8 +17,11 @@ cd "${REPO_ROOT}"
 PYTHON="${PYTHON:-python}"
 
 # --- model / data locations -------------------------------------------------
-MODEL="${MODEL:-YOUR_MODEL_PATH}"
-if [[ -z "${MODEL}" || "${MODEL}" == "YOUR_MODEL_PATH" ]]; then
+# `MODEL` is the checkpoint path; on main these scripts used `CKPT=<path>` and
+# `MODEL=<output label>`, so `CKPT` is accepted as a fallback for the path and
+# `MODEL_NAME` replaces the old label.
+MODEL="${MODEL:-${CKPT:-YOUR_MODEL_PATH}}"
+if [[ "${MODEL}" == "YOUR_MODEL_PATH" ]]; then
     echo "ERROR: set MODEL to your checkpoint path, e.g." >&2
     echo "  MODEL=liuhaotian/llava-v1.5-7b bash scripts/v1_5/eval/sqa.sh 0.778 128" >&2
     exit 1
@@ -36,7 +39,14 @@ ANSWERS="${OUT_DIR}/${MODEL_NAME}.jsonl"
 REDUCTION_RATIO="${1:-${REDUCTION_RATIO:-0.778}}"
 MAX_NUM_TRUNCTION="${2:-${MAX_NUM_TRUNCTION:-128}}"
 
-# --- generation settings (SQA = option letter, historical LLaVA used 16) ----
+# --- generation settings ----------------------------------------------------
+# Two SQA budgets exist in practice, so this is explicit and overridable:
+#   * 16  = the DART/paper path (lmms-eval scienceqa_img, max_new_tokens: 16),
+#           which is what the DIVE numbers were produced with;
+#   * 1024 = upstream LLaVA's hardcoded value in model_vqa_science.py, which is
+#           what this repo's sqa.sh did before this PR.
+# Behaviour change: a bare `bash scripts/v1_5/eval/sqa.sh` now uses 16 instead
+# of 1024. Reproduce older/upstream numbers with MAX_NEW_TOKENS=1024.
 MAX_NEW_TOKENS="${MAX_NEW_TOKENS:-16}"
 TOP_P="${TOP_P:-1.0}"
 NUM_BEAMS="${NUM_BEAMS:-1}"

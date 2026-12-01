@@ -142,7 +142,8 @@ def eval_model(args):
     # Reproducibility: seed before anything else touches RNG state.
     set_seed(args.seed)
 
-    questions = [json.loads(q) for q in open(os.path.expanduser(args.question_file), "r", encoding="utf-8")]
+    with open(os.path.expanduser(args.question_file), "r", encoding="utf-8") as f:
+        questions = [json.loads(q) for q in f]
     questions = get_chunk(questions, args.num_chunks, args.chunk_idx)
     # Row-level pre-flight check so a bad data root fails in seconds, not after
     # the model is loaded and half the answers are written.
@@ -174,6 +175,13 @@ def eval_model(args):
         "max_new_tokens": args.max_new_tokens,
         "use_cache": True,
     }
+    # Defaults are greedy; warn when sampling is turned on without also
+    # truncating the distribution, because those runs are not reproducible
+    # across machines even with the same seed.
+    if args.temperature > 0 and args.top_p >= 1.0:
+        print("WARNING: temperature > 0 with top_p >= 1.0 samples from the full "
+              "distribution; results are seed-dependent and not comparable to "
+              "greedy runs. Pass --top_p 0.9 (etc.) or --temperature 0.")
     print(f"[generation] {gen_kwargs} seed={args.seed} num_workers={args.num_workers}")
 
     data_loader = create_data_loader(questions, image_folder, tokenizer, image_processor, model.config, args)
@@ -202,6 +210,9 @@ def eval_model(args):
             n_output_tokens = int(max(0, output_ids.shape[-1] - input_ids.shape[-1]))
 
             ans_id = shortuuid.uuid()
+            # metadata is additive: callers that only read question_id/text are
+            # unaffected, and downstream tooling can recover the exact decoding
+            # configuration from the answers file itself.
             ans_file.write(json.dumps({"question_id": idx,
                                        "prompt": cur_prompt,
                                        "text": outputs,
@@ -225,15 +236,17 @@ if __name__ == "__main__":
     parser.add_argument("--conv-mode", type=str, default="llava_v1")
     parser.add_argument("--num-chunks", type=int, default=1)
     parser.add_argument("--chunk-idx", type=int, default=0)
-    parser.add_argument("--temperature", type=float, default=0.2)
+    parser.add_argument("--temperature", type=float, default=0.0,
+                        help="0.0 (default) = greedy decoding, which is what the eval scripts and the paper use; > 0 enables sampling")
     parser.add_argument("--top_p", type=float, default=1.0)
     parser.add_argument("--num_beams", type=int, default=1)
-    parser.add_argument("--max_new_tokens", type=int, default=128)
+    parser.add_argument("--max_new_tokens", type=int, default=128,
+                        help="answer budget; the benchmark scripts pass this explicitly (GQA/MME/SQA 16, POPE/OCRBench 128, TextVQA/VizWiz 1024)")
     # Greedy decoding (temperature 0) is deterministic, but seeding keeps
     # sampling runs and any nondeterministic kernel behaviour reproducible too.
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--num_workers", type=int, default=0,
-                        help="DataLoader workers; 0 (default) keeps image loading in the main process, which is the safest way to get a clear missing-image error")
+                        help="DataLoader workers; 0 (default) keeps image loading in the main process so a missing image raises one clear row-level error. Rows are always emitted in question-file order because shuffle=False")
 
     parser.add_argument('--attn_implementation', type=str, default='flash_attention_2', help='attn_implementation')
     parser.add_argument('--sparse', default=False, action='store_true', help='sparse')

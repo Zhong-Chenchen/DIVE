@@ -17,8 +17,11 @@ cd "${REPO_ROOT}"
 PYTHON="${PYTHON:-python}"
 
 # --- model / data locations -------------------------------------------------
-MODEL="${MODEL:-YOUR_MODEL_PATH}"
-if [[ -z "${MODEL}" || "${MODEL}" == "YOUR_MODEL_PATH" ]]; then
+# `MODEL` is the checkpoint path; on main these scripts used `CKPT=<path>` and
+# `MODEL=<output label>`, so `CKPT` is accepted as a fallback for the path and
+# `MODEL_NAME` replaces the old label.
+MODEL="${MODEL:-${CKPT:-YOUR_MODEL_PATH}}"
+if [[ "${MODEL}" == "YOUR_MODEL_PATH" ]]; then
     echo "ERROR: set MODEL to your checkpoint path, e.g." >&2
     echo "  MODEL=liuhaotian/llava-v1.5-7b bash scripts/v1_5/eval/textvqa.sh 0.778 128" >&2
     exit 1
@@ -37,7 +40,12 @@ ANSWERS="${OUT_DIR}/${MODEL_NAME}.jsonl"
 REDUCTION_RATIO="${1:-${REDUCTION_RATIO:-0.778}}"
 MAX_NUM_TRUNCTION="${2:-${MAX_NUM_TRUNCTION:-128}}"
 
-# --- generation settings (TextVQA = short answer/OCR phrase, 1024) ----------
+# --- generation settings ----------------------------------------------------
+# 1024 = the DART/paper lmms-eval textvqa task default. Before this PR textvqa.sh
+# passed no budget, so the entrypoint default (128, also upstream LLaVA's
+# default) applied. Answers are scored as whole strings by the official
+# TextVQA accuracy, so runs at 1024 and runs at 128 are NOT directly
+# comparable: set MAX_NEW_TOKENS=128 to reproduce pre-PR/upstream numbers.
 MAX_NEW_TOKENS="${MAX_NEW_TOKENS:-1024}"
 TOP_P="${TOP_P:-1.0}"
 NUM_BEAMS="${NUM_BEAMS:-1}"
