@@ -4,6 +4,61 @@ In LLaVA-1.5, we evaluate models on a diverse set of 12 benchmarks. To ensure th
 
 Currently, we mostly utilize the official toolkit or server for the evaluation.
 
+## Generation settings
+
+The DIVE evaluation scripts pin the decoding configuration so that two runs of
+the same command produce the same answers file:
+
+| setting | value | why |
+| --- | --- | --- |
+| `temperature` | `0` | greedy decoding, matches the chat demo |
+| `top_p` | `1.0` | sampling is off; `top_p` must not silently perturb greedy runs |
+| `num_beams` | `1` | no beam search, same reason as upstream LLaVA |
+| `seed` | `0` | seeds python/numpy/torch before inference |
+| `num_workers` (DataLoader) | `0` | deterministic image loading order, clear per-row errors |
+| `max_new_tokens` | `16` (GQA, MME, SQA) / `128` (POPE, OCRBench) / `1024` (TextVQA, VizWiz) | per-benchmark answer budget |
+
+`max_new_tokens` used to be hardcoded in the Python entrypoints (SQA `1024`,
+OCRBench `128`) and left at its default (`128`) for everything else, so the
+budget silently depended on which entrypoint the script happened to call. It is
+now an explicit flag, the scripts always pass it, and
+`model_vqa_loader.py` records the generation kwargs and the number of generated
+tokens in the `metadata` field of every answer row.
+
+## Common options for the LLaVA-1.5 scripts
+
+The scripts below (`gqa`, `mme`, `pope`, `sqa`, `textvqa`, `vizwiz`, `ocrbench`)
+share the same interface. They run from any working directory, fail fast on a
+missing data root, and only run the converter/evaluator when inference
+succeeded.
+
+```Shell
+MODEL=/path/to/checkpoint \
+DATA_ROOT=./playground/data/eval \
+CUDA_VISIBLE_DEVICES=0 \
+bash scripts/v1_5/eval/pope.sh [reduction_ratio] [max_num_trunction]
+```
+
+- `MODEL` (required): checkpoint path or HF id. The script aborts if it is unset.
+- `MODEL_NAME` (default `basename $MODEL`): name used for answer files and for
+  the official converters, so keep it stable across runs you want to compare.
+- `DATA_ROOT` (default `./playground/data/eval`): where the benchmark assets live.
+- `OUT_DIR`: answer directory. Defaults to `${DATA_ROOT}/<benchmark>/answers`;
+  set it per run if you want to keep several budgets/configs side by side.
+- `REDUCTION_RATIO`, `MAX_NUM_TRUNCTION` (or the positional `$1`/`$2`): DIVE knobs.
+- `MAX_NEW_TOKENS`, `TOP_P`, `NUM_BEAMS`, `SEED`, `NUM_WORKERS`: generation overrides.
+- `SKIP_EVAL=1`: stop after writing the answers file.
+- `PYTHON` (default `python`): interpreter to use, e.g. `PYTHON=python3`.
+
+Example for a 64-token budget:
+
+```Shell
+MODEL=liuhaotian/llava-v1.5-7b bash scripts/v1_5/eval/textvqa.sh 0.889 64
+```
+
+Answers are always truncated/rewritten by the inference step, so an evaluator is
+never run against a stale file from an earlier budget.
+
 ## Evaluate on Custom Datasets
 
 You can evaluate LLaVA on your custom datasets by converting your dataset to LLaVA's jsonl format, and evaluate using [`model_vqa.py`](https://github.com/haotian-liu/LLaVA/blob/main/llava/eval/model_vqa.py).
@@ -39,51 +94,63 @@ Before preparing task-specific data, **you MUST first download [eval.zip](https:
 ### VQAv2
 
 1. Download [`test2015`](http://images.cocodataset.org/zips/test2015.zip) and put it under `./playground/data/eval/vqav2`.
-2. Multi-GPU inference.
+2. Multi-GPU inference. `vqav2.sh` is not part of the env-var interface above: edit `CKPT=YOUR_MODEL_PATH` in the script (or export `CKPT`) first.
 ```Shell
-CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 bash scripts/v1_5/eval/vqav2.sh
+CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 CKPT=/path/to/checkpoint bash scripts/v1_5/eval/vqav2.sh
 ```
-3. Submit the results to the [evaluation server](https://eval.ai/web/challenges/challenge-page/830/my-submission): `./playground/data/eval/vqav2/answers_upload`.
+3. There is no local score: the answers are only scored by the official server. Submit `./playground/data/eval/vqav2/answers_upload` to the [evaluation server](https://eval.ai/web/challenges/challenge-page/830/my-submission) and report the server number, not a locally recomputed one.
 
 ### GQA
 
 1. Download the [data](https://cs.stanford.edu/people/dorarad/gqa/download.html) and [evaluation scripts](https://cs.stanford.edu/people/dorarad/gqa/evaluate.html) following the official instructions and put under `./playground/data/eval/gqa/data`. You may need to modify `eval.py` as [this](https://gist.github.com/haotian-liu/db6eddc2a984b4cbcc8a7f26fd523187) due to the missing assets in the GQA v1.2 release.
-2. Multi-GPU inference.
+2. Multi-GPU inference, official evaluation. One chunk is generated per visible GPU; the script merges the chunks into `merge.jsonl`, refuses to merge on a failed/empty chunk, checks that the merged row count matches the question file, and only then converts and evaluates.
 ```Shell
-CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 bash scripts/v1_5/eval/gqa.sh
+MODEL=/path/to/checkpoint CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 bash scripts/v1_5/eval/gqa.sh 0.778 128
 ```
 
-### VisWiz
+### VizWiz
 
 1. Download [`test.json`](https://vizwiz.cs.colorado.edu/VizWiz_final/vqa_data/Annotations.zip) and extract [`test.zip`](https://vizwiz.cs.colorado.edu/VizWiz_final/images/test.zip) to `test`. Put them under `./playground/data/eval/vizwiz`.
 2. Single-GPU inference.
 ```Shell
-CUDA_VISIBLE_DEVICES=0 bash scripts/v1_5/eval/vizwiz.sh
+MODEL=/path/to/checkpoint CUDA_VISIBLE_DEVICES=0 bash scripts/v1_5/eval/vizwiz.sh 0.778 128
 ```
-3. Submit the results to the [evaluation server](https://eval.ai/web/challenges/challenge-page/2185/my-submission): `./playground/data/eval/vizwiz/answers_upload`.
+3. **val vs test.** The assets above are the **test** split, which has no public
+   ground truth: `answers_upload/<MODEL_NAME>.json` has to be scored by the
+   VizWiz challenge server. Any accuracy you compute locally on the test split
+   is not a VizWiz score. The **val** split does ship annotations, and the same
+   entrypoint can be pointed at it:
+```Shell
+MODEL=/path/to/checkpoint DATA_ROOT=./playground/data/eval \
+QUESTIONS_FILE=./playground/data/eval/vizwiz/llava_val.jsonl \
+IMAGES_DIR=./playground/data/eval/vizwiz/val \
+SKIP_UPLOAD=1 bash scripts/v1_5/eval/vizwiz.sh 0.778 128
+```
+   Report which split a number came from.
+4. Submit the results to the [evaluation server](https://eval.ai/web/challenges/challenge-page/2185/my-submission): `./playground/data/eval/vizwiz/answers_upload`.
 
 ### ScienceQA
 
 1. Under `./playground/data/eval/scienceqa`, download `images`, `pid_splits.json`, `problems.json` from the `data/scienceqa` folder of the ScienceQA [repo](https://github.com/lupantech/ScienceQA).
-2. Single-GPU inference and evaluate.
+2. Single-GPU inference and evaluate. SQA is a multiple-choice task, so the answer budget is 16 new tokens (the old script hardcoded 1024, which mostly generated padding after the option letter).
 ```Shell
-CUDA_VISIBLE_DEVICES=0 bash scripts/v1_5/eval/sqa.sh
+MODEL=/path/to/checkpoint CUDA_VISIBLE_DEVICES=0 bash scripts/v1_5/eval/sqa.sh 0.778 128
 ```
 
 ### TextVQA
 
 1. Download [`TextVQA_0.5.1_val.json`](https://dl.fbaipublicfiles.com/textvqa/data/TextVQA_0.5.1_val.json) and [images](https://dl.fbaipublicfiles.com/textvqa/images/train_val_images.zip) and extract to `./playground/data/eval/textvqa`.
-2. Single-GPU inference and evaluate.
+2. Single-GPU inference and evaluate. TextVQA uses the 1024-token budget because answers are OCR strings plus a rationale; the OCR-augmented prompt (`--is_textvqa`) is required for the reported number.
 ```Shell
-CUDA_VISIBLE_DEVICES=0 bash scripts/v1_5/eval/textvqa.sh
+MODEL=/path/to/checkpoint CUDA_VISIBLE_DEVICES=0 bash scripts/v1_5/eval/textvqa.sh 0.778 128
 ```
 
 ### POPE
 
 1. Download `coco` from [POPE](https://github.com/AoiDragon/POPE/tree/e3e39262c85a6a83f26cf5094022a782cb0df58d/output/coco) and put under `./playground/data/eval/pope`.
-2. Single-GPU inference and evaluate.
+2. Single-GPU inference and evaluate (128-token budget; answers are yes/no, the local `eval_pope.py` reports precision/recall/F1/accuracy).
 ```Shell
-CUDA_VISIBLE_DEVICES=0 bash scripts/v1_5/eval/pope.sh
+MODEL=/path/to/checkpoint CUDA_VISIBLE_DEVICES=0 bash scripts/v1_5/eval/pope.sh 0.778 128
 ```
 
 ### MME
@@ -91,10 +158,19 @@ CUDA_VISIBLE_DEVICES=0 bash scripts/v1_5/eval/pope.sh
 1. Download the data following the official instructions [here](https://github.com/BradyFU/Awesome-Multimodal-Large-Language-Models/tree/Evaluation).
 2. Downloaded images to `MME_Benchmark_release_version`.
 3. put the official `eval_tool` and `MME_Benchmark_release_version` under `./playground/data/eval/MME`.
-4. Single-GPU inference and evaluate.
+4. Single-GPU inference and evaluate (16-token budget; answers are `yes`/`no`). The answers file has to stay at `./playground/data/eval/MME/answers/<MODEL_NAME>.jsonl` because the official `convert_answer_to_mme.py` derives its own layout from it, so do not override `OUT_DIR` for MME.
 ```Shell
-CUDA_VISIBLE_DEVICES=0 bash scripts/v1_5/eval/mme.sh
+MODEL=/path/to/checkpoint CUDA_VISIBLE_DEVICES=0 bash scripts/v1_5/eval/mme.sh 0.778 128
 ```
+
+### OCRBench
+
+1. Put `OCRBench.json` and `OCRBench_Images` under `./playground/data/eval/OCRBench` (see the [OCRBench repo](https://github.com/Yuliang-Liu/Multimodal-OCR)).
+2. Single-GPU inference and the official scoring (128-token budget, one answer per image).
+```Shell
+MODEL=/path/to/checkpoint CUDA_VISIBLE_DEVICES=0 bash scripts/v1_5/eval/ocrbench.sh 0.778 128
+```
+3. Results and the printed official score are in `./playground/data/eval/OCRBench/results/<MODEL_NAME>_OCRBench.json`. The script deletes a previous results file first, because the underlying `model_vqa_ocrbench.py` resumes from existing predictions and would otherwise mix generation settings; pass `RESUME=1` to keep it deliberately.
 
 ### MMBench
 

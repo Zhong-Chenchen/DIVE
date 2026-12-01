@@ -60,14 +60,29 @@ cd ../../../lmms-eval && pip install -e .
 ### LLaVA-1.5
 
 ```bash
+MODEL=/path/to/checkpoint \
+DATA_ROOT=./playground/data/eval \
 bash scripts/v1_5/eval/[benchmark].sh [reduction_ratio] [max_num_trunction]
 ```
 
+`MODEL` is required (`MODEL_NAME` defaults to its basename); `DATA_ROOT`
+defaults to `./playground/data/eval`, and `OUT_DIR` can point the answers at a
+per-run directory. The scripts use greedy decoding (`temperature 0`,
+`top_p 1.0`, `num_beams 1`, `seed 0`) and pass an explicit `max_new_tokens` per
+benchmark, so a benchmark run is reproducible from the command line alone. See
+[docs/Evaluation.md](docs/Evaluation.md) for the setting per benchmark, the
+official scoring servers, and the VizWiz val/test caveat.
+
 ```bash
-CUDA_VISIBLE_DEVICES=0 bash scripts/v1_5/eval/textvqa.sh 0.778 128
-CUDA_VISIBLE_DEVICES=0 bash scripts/v1_5/eval/pope.sh 0.778 128
-CUDA_VISIBLE_DEVICES=0 bash scripts/v1_5/eval/mme.sh 0.778 128
+MODEL=liuhaotian/llava-v1.5-7b CUDA_VISIBLE_DEVICES=0 bash scripts/v1_5/eval/textvqa.sh 0.778 128
+MODEL=liuhaotian/llava-v1.5-7b CUDA_VISIBLE_DEVICES=0 bash scripts/v1_5/eval/pope.sh 0.778 128
+MODEL=liuhaotian/llava-v1.5-7b CUDA_VISIBLE_DEVICES=0 bash scripts/v1_5/eval/mme.sh 0.778 128
+MODEL=liuhaotian/llava-v1.5-7b CUDA_VISIBLE_DEVICES=0 bash scripts/v1_5/eval/ocrbench.sh 0.778 128
 ```
+
+The scripts that use the `MODEL`/`DATA_ROOT` interface are `gqa`, `mme`, `pope`,
+`sqa`, `textvqa`, `vizwiz` and `ocrbench`. `vqav2.sh` and the other scripts still
+expect you to edit `CKPT` inside the script.
 
 ### LLaVA-NeXT
 

@@ -1,4 +1,6 @@
 import argparse
+import numpy as np
+import random
 import torch
 import os
 import json
@@ -37,6 +39,14 @@ def configure_DIVE(model, args):
             model.get_model().config.DIVE_config = None
 
 
+def set_seed(seed):
+    """Seed python/numpy/torch so that a re-run of the same command matches."""
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+
+
 def split_list(lst, n):
     """Split a list into n (roughly) equal-sized chunks"""
     chunk_size = math.ceil(len(lst) / n)  # integer division
@@ -49,6 +59,9 @@ def get_chunk(lst, n, k):
 
 
 def eval_model(args):
+    # Reproducibility: seed before anything else touches RNG state.
+    set_seed(args.seed)
+
     # Model
     disable_torch_init()
     model_path = os.path.expanduser(args.model_path)
@@ -57,11 +70,24 @@ def eval_model(args):
 
     configure_DIVE(model, args)
 
-    questions = json.load(open(os.path.expanduser(args.question_file), "r"))
+    questions = json.load(open(os.path.expanduser(args.question_file), "r", encoding="utf-8"))
     questions = get_chunk(questions, args.num_chunks, args.chunk_idx)
     answers_file = os.path.expanduser(args.answers_file)
-    os.makedirs(os.path.dirname(answers_file), exist_ok=True)
-    ans_file = open(answers_file, "w")
+    answer_dir = os.path.dirname(answers_file)
+    if answer_dir:
+        os.makedirs(answer_dir, exist_ok=True)
+
+    gen_kwargs = {
+        "do_sample": True if args.temperature > 0 else False,
+        "temperature": args.temperature,
+        "top_p": args.top_p,
+        "num_beams": args.num_beams,
+        "max_new_tokens": args.max_new_tokens,
+        "use_cache": True,
+    }
+    print(f"[generation] {gen_kwargs} seed={args.seed}")
+
+    ans_file = open(answers_file, "w", encoding="utf-8")
     for i, line in enumerate(tqdm(questions)):
         idx = line["id"]
         question = line['conversations'][0]
@@ -70,7 +96,12 @@ def eval_model(args):
 
         if 'image' in line:
             image_file = line["image"]
-            image = Image.open(os.path.join(args.image_folder, image_file))
+            image_path = os.path.join(args.image_folder, image_file)
+            if not os.path.isfile(image_path):
+                raise FileNotFoundError(
+                    f"Missing image for sample id={idx} (row {i}): {image_path}"
+                )
+            image = Image.open(image_path).convert('RGB')
             image_tensor = process_images([image], image_processor, model.config)[0]
             images = image_tensor.unsqueeze(0).half().cuda()
             image_sizes = [image.size]
@@ -103,10 +134,7 @@ def eval_model(args):
                 input_ids,
                 images=images,
                 image_sizes=image_sizes,
-                do_sample=True if args.temperature > 0 else False,
-                temperature=args.temperature,
-                max_new_tokens=1024,
-                use_cache=True,
+                **gen_kwargs,
             )
 
         outputs = tokenizer.batch_decode(output_ids, skip_special_tokens=True)[0].strip()
@@ -132,6 +160,14 @@ if __name__ == "__main__":
     parser.add_argument("--num-chunks", type=int, default=1)
     parser.add_argument("--chunk-idx", type=int, default=0)
     parser.add_argument("--temperature", type=float, default=0.2)
+    parser.add_argument("--top_p", type=float, default=1.0)
+    parser.add_argument("--num_beams", type=int, default=1)
+    # Historical SQA evaluation in LLaVA used short greedy answers; 16 tokens is
+    # enough for an option letter plus a short rationale.
+    parser.add_argument("--max_new_tokens", type=int, default=16)
+    # Greedy decoding (temperature 0) is deterministic, but seeding keeps
+    # sampling runs and any nondeterministic kernel behaviour reproducible too.
+    parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--answer-prompter", action="store_true")
     parser.add_argument("--single-pred-prompt", action="store_true")
 

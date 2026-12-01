@@ -1,54 +1,136 @@
 #!/bin/bash
+# GQA (testdev_balanced) evaluation for LLaVA-1.5 + DIVE.
+#
+# Usage (from anywhere):
+#   MODEL=liuhaotian/llava-v1.5-7b bash scripts/v1_5/eval/gqa.sh [reduction_ratio] [max_num_trunction]
+#
+# Environment overrides:
+#   MODEL, MODEL_NAME, DATA_ROOT, OUT_DIR, CUDA_VISIBLE_DEVICES, PYTHON,
+#   REDUCTION_RATIO, MAX_NUM_TRUNCTION, MAX_NEW_TOKENS, TOP_P, NUM_BEAMS, SEED,
+#   NUM_WORKERS, SKIP_EVAL
+set -euo pipefail
 
-export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
+cd "${REPO_ROOT}"
 
-gpu_list="${CUDA_VISIBLE_DEVICES:-0}"
-IFS=',' read -ra GPULIST <<< "$gpu_list"
+PYTHON="${PYTHON:-python}"
 
-CHUNKS=${#GPULIST[@]}
+# --- model / data locations -------------------------------------------------
+MODEL="${MODEL:-YOUR_MODEL_PATH}"
+if [[ -z "${MODEL}" || "${MODEL}" == "YOUR_MODEL_PATH" ]]; then
+    echo "ERROR: set MODEL to your checkpoint path, e.g." >&2
+    echo "  MODEL=liuhaotian/llava-v1.5-7b bash scripts/v1_5/eval/gqa.sh 0.778 128" >&2
+    exit 1
+fi
+MODEL_NAME="${MODEL_NAME:-$(basename "${MODEL}")}"
+DATA_ROOT="${DATA_ROOT:-./playground/data/eval}"
 
-CKPT="llava-v1.5-7b"
-MODEL=YOUR_MODEL_PATH
-reduction_ratio=$1
-max_num_trunction=$2
-
+BENCH_DIR="${DATA_ROOT}/gqa"
 SPLIT="llava_gqa_testdev_balanced"
-GQADIR="./playground/data/eval/gqa/data"
+QUESTIONS="${BENCH_DIR}/${SPLIT}.jsonl"
+IMAGES="${BENCH_DIR}/data/images"
+GQA_DIR="${BENCH_DIR}/data"
+OUT_DIR="${OUT_DIR:-${BENCH_DIR}/answers/${MODEL_NAME}}"
 
+# --- DIVE knobs (positional args kept for backward compatibility) -----------
+REDUCTION_RATIO="${1:-${REDUCTION_RATIO:-0.778}}"
+MAX_NUM_TRUNCTION="${2:-${MAX_NUM_TRUNCTION:-128}}"
+
+# --- generation settings (GQA = short answer, 16 new tokens) ----------------
+MAX_NEW_TOKENS="${MAX_NEW_TOKENS:-16}"
+TOP_P="${TOP_P:-1.0}"
+NUM_BEAMS="${NUM_BEAMS:-1}"
+SEED="${SEED:-0}"
+NUM_WORKERS="${NUM_WORKERS:-0}"
+
+for path in "${QUESTIONS}" "${IMAGES}" "${GQA_DIR}"; do
+    if [[ ! -e "${path}" ]]; then
+        echo "ERROR: missing ${path} (see docs/Evaluation.md for the expected layout under DATA_ROOT=${DATA_ROOT})" >&2
+        exit 1
+    fi
+done
+
+mkdir -p "${OUT_DIR}"
+
+# Multi-GPU: one process per visible GPU, each writing its own chunk.
+export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0,1,2,3,4,5,6,7}"
+gpu_list="${CUDA_VISIBLE_DEVICES}"
+IFS=',' read -ra GPULIST <<< "${gpu_list}"
+CHUNKS=${#GPULIST[@]}
+echo "GQA: ${CHUNKS} chunk(s) on GPUs ${gpu_list}"
+
+# Never mix answers from a previous run into this run's merge.
+rm -f "${OUT_DIR}/${SPLIT}"/*.jsonl "${OUT_DIR}/merge.jsonl" 2>/dev/null || true
+
+pids=()
 for IDX in $(seq 0 $((CHUNKS-1))); do
-    CUDA_VISIBLE_DEVICES=${GPULIST[$IDX]} python -m llava.eval.model_vqa_loader \
-        --model-path $MODEL \
-        --question-file ./playground/data/eval/gqa/$SPLIT.jsonl \
-        --image-folder ./playground/data/eval/gqa/data/images \
-        --answers-file ./playground/data/eval/gqa/answers/$SPLIT/$CKPT/${CHUNKS}_${IDX}.jsonl \
-        --num-chunks $CHUNKS \
-        --chunk-idx $IDX \
+    CUDA_VISIBLE_DEVICES="${GPULIST[$IDX]}" "${PYTHON}" -m llava.eval.model_vqa_loader \
+        --model-path "${MODEL}" \
+        --question-file "${QUESTIONS}" \
+        --image-folder "${IMAGES}" \
+        --answers-file "${OUT_DIR}/${SPLIT}/${CHUNKS}_${IDX}.jsonl" \
+        --num-chunks "${CHUNKS}" \
+        --chunk-idx "${IDX}" \
         --temperature 0 \
+        --top_p "${TOP_P}" \
+        --num_beams "${NUM_BEAMS}" \
+        --max_new_tokens "${MAX_NEW_TOKENS}" \
+        --seed "${SEED}" \
+        --num_workers "${NUM_WORKERS}" \
+        --conv-mode vicuna_v1 \
         --sparse \
         --attn_implementation sdpa \
         --pruned_layer 2 \
         --image_token_start_index 35 \
         --image_token_length 576 \
-        --reduction_ratio $reduction_ratio \
-        --max_num_trunction $max_num_trunction \
+        --reduction_ratio "${REDUCTION_RATIO}" \
+        --max_num_trunction "${MAX_NUM_TRUNCTION}" \
         --pivot_image_token 4 \
-        --pivot_text_token 4 \
-        --conv-mode vicuna_v1 &
+        --pivot_text_token 4 &
+    pids+=("$!")
 done
 
-wait
+infer_status=0
+for pid in "${pids[@]}"; do
+    if ! wait "${pid}"; then
+        infer_status=1
+    fi
+done
+if [[ "${infer_status}" -ne 0 ]]; then
+    echo "ERROR: GQA inference failed; not merging or evaluating partial answers." >&2
+    exit 1
+fi
 
-output_file=./playground/data/eval/gqa/answers/$SPLIT/$CKPT/merge.jsonl
-
-# Clear out the output file if it exists.
-> "$output_file"
-
-# Loop through the indices and concatenate each file.
+output_file="${OUT_DIR}/merge.jsonl"
+: > "${output_file}"
 for IDX in $(seq 0 $((CHUNKS-1))); do
-    cat ./playground/data/eval/gqa/answers/$SPLIT/$CKPT/${CHUNKS}_${IDX}.jsonl >> "$output_file"
+    chunk_file="${OUT_DIR}/${SPLIT}/${CHUNKS}_${IDX}.jsonl"
+    if [[ ! -s "${chunk_file}" ]]; then
+        echo "ERROR: chunk ${chunk_file} is missing or empty; refusing to merge." >&2
+        exit 1
+    fi
+    cat "${chunk_file}" >> "${output_file}"
 done
 
-python scripts/convert_gqa_for_eval.py --src $output_file --dst $GQADIR/testdev_balanced_predictions.json
+# Guard against silently dropped rows (e.g. a chunk that stopped early).
+expected_rows=$(awk 'END{print NR}' "${QUESTIONS}")
+merged_rows=$(awk 'END{print NR}' "${output_file}")
+if [[ "${merged_rows}" != "${expected_rows}" ]]; then
+    echo "ERROR: merged answers have ${merged_rows} rows, question file has ${expected_rows}." >&2
+    exit 1
+fi
 
-cd $GQADIR
-python eval/eval.py --tier testdev_balanced
+if [[ "${SKIP_EVAL:-0}" == "1" ]]; then
+    echo "Answers merged into ${output_file} (SKIP_EVAL=1, skipping official GQA evaluation)."
+    exit 0
+fi
+
+"${PYTHON}" scripts/convert_gqa_for_eval.py \
+    --src "${output_file}" \
+    --dst "${GQA_DIR}/testdev_balanced_predictions.json"
+
+(
+    cd "${GQA_DIR}"
+    "${PYTHON}" eval/eval.py --tier testdev_balanced
+)
