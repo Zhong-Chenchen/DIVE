@@ -1,8 +1,41 @@
-"""DIVE visual-token reduction model.
+"""DIVE visual-token reduction model (paper path).
 
 This module contains the consolidated final DIVE implementation. The former
 DIVE-10 through DIVE-35 files represented incremental variants of the same
 model; their behavior is kept here without the versioned inheritance chain.
+
+Selection paths
+---------------
+The paper model is ``DIVE(TRACE35)``: TRACE-35 selection (greedy source
+residual coverage + text-conditioned task modulation + semantic halo repair)
+applied crop-wise over fixed 576-token visual crops, so that tokens selected
+inside one crop cannot suppress a semantically similar but spatially different
+token in another crop.
+
+1. crop-wise path (default, paper behavior): used when the image span is a
+   positive multiple of ``crop_token_length`` (576 by default) and longer than
+   one crop. The total budget is split per crop, ``base + 1`` for the first
+   ``remainder`` crops, and every crop runs the TRACE-35 selector on its own
+   residual state. Retained indices are sorted inside each crop and crops are
+   concatenated in ascending order, so the result is globally ascending.
+2. TRACE-35 fallback: single crop (``img_len <= crop_token_length``), a span
+   that is not a whole number of crops, or diagnostics enabled
+   (``dive_dump_dir``). This is exactly the historical behavior; the square-grid
+   fast path picks the materialized selector and other geometries the no-dump
+   selector.
+
+Optional config keys (``DIVE_config``) in addition to the historical set
+(``K``, ``image_token_start_index``, ``image_token_length``,
+``max_num_trunction``, ``reduction_ratio``, ``pivot_image_token``,
+``pivot_text_token``, ``task_topm``, ``task_lambda``, ``ortho_eta``,
+``task_eta``, ``merge_gamma``, ``text_mode``, ``profile_selector``,
+``dive_dump_dir``):
+
+``crop_token_length`` (default 576)
+    Tokens per visual crop for the crop-wise path.
+``crop_wise`` (default ``True``)
+    Set to ``False`` to force the pre-parity single-span selection over the
+    whole image span (no per-crop budget split).
 """
 
 import math
@@ -157,6 +190,7 @@ class DIVE(LlamaModel):
 
     _EPS = 1e-8
     _DIVE_NAME = "dive"
+    _CROP_TOKEN_LENGTH = 576
     _RETURN_LAYER_AUX = True
     _ASSUME_NO_PADDING = True
     _LAST_LOGIT_ONLY = True
@@ -519,12 +553,175 @@ class DIVE(LlamaModel):
         side = math.isqrt(img_len)
         return side * side == img_len
 
-    def _select_tokens(self, config: LlamaConfig, last_layer_state: torch.Tensor, any_states=None):
+    def _select_tokens_global(self, config: LlamaConfig, last_layer_state: torch.Tensor, any_states=None):
         """Select retained image tokens using the final geometry-gated path."""
         img_len = self._effective_image_length(config, last_layer_state)
         if self._is_square_grid(img_len) or config.DIVE_config.get("dive_dump_dir"):
             return self._select_tokens_full(config, last_layer_state, any_states)
         return self._select_tokens_no_dump(config, last_layer_state, any_states)
+
+    def _select_tokens(self, config: LlamaConfig, last_layer_state: torch.Tensor, any_states=None):
+        """Paper DIVE-35 selection: crop-wise TRACE-35 with a TRACE-35 fallback."""
+        if config.DIVE_config.get("crop_wise", True):
+            return self._select_tokens_cropwise(config, last_layer_state, any_states)
+        return self._select_tokens_global(config, last_layer_state, any_states)
+
+    def _select_tokens_cropwise(
+        self, config: LlamaConfig, last_layer_state: torch.Tensor, any_states=None
+    ):
+        """TRACE-35 run independently inside every fixed-length visual crop.
+
+        Mirrors the historical paper class ``DIVE(TRACE35)``: the text source is
+        normalized once globally, each crop owns its own residual state, the
+        per-crop budget is ``keep_total // n_crops`` plus one token for the first
+        ``keep_total % n_crops`` crops, and any layout that is not a whole number
+        of crops (including the fixed-576 single-crop LLaVA-1.5 layout) falls
+        back to the global TRACE-35 path.
+        """
+        dive_config = config.DIVE_config
+        img_start = int(dive_config["image_token_start_index"])
+        max_tok = dive_config["max_num_trunction"]
+        ratio = dive_config["reduction_ratio"]
+        img_len = self._effective_image_length(config, last_layer_state)
+        crop_len = int(dive_config.get("crop_token_length", self._CROP_TOKEN_LENGTH))
+        device = last_layer_state.device
+
+        if dive_config.get("dive_dump_dir"):
+            return self._select_tokens_global(config, last_layer_state, any_states)
+        if crop_len <= 0 or img_len <= crop_len or img_len % crop_len != 0:
+            return self._select_tokens_global(config, last_layer_state, any_states)
+
+        img_end = img_start + img_len
+        keep_total = min(compute_keep_count(max_tok, img_len, ratio), img_len)
+        if keep_total <= 0:
+            return torch.empty(0, device=device, dtype=torch.long)
+
+        n_crops = img_len // crop_len
+        base_keep, remainder = divmod(int(keep_total), n_crops)
+        if base_keep <= 0 and remainder <= 0:
+            return torch.empty(0, device=device, dtype=torch.long)
+
+        profile_enabled = bool(dive_config.get("profile_selector", False))
+        marks = {}
+        self._profile_mark(profile_enabled, device, marks, "start")
+
+        text_source = self._choose_text_source(
+            dive_config, last_layer_state, img_start, img_end
+        )
+        has_text = text_source.shape[0] > 0
+        text_states = F.normalize(text_source, dim=-1) if has_text else None
+
+        task_topm = int(dive_config.get("task_topm", 3))
+        task_lambda = float(dive_config.get("task_lambda", 1.5))
+        ortho_eta = float(dive_config.get("ortho_eta", 0.8))
+        task_eta = float(dive_config.get("task_eta", 0.8))
+        if has_text and text_states is not None:
+            task_topm = max(1, min(task_topm, text_states.shape[0]))
+
+        self._profile_mark(profile_enabled, device, marks, "init")
+
+        retained_chunks = []
+        total_refresh_count = 0
+        total_halo_swaps = 0
+        any_support_gate_open = False
+        support_values = []
+        refresh_stride = 1
+        three_row_exact_refresh = False
+
+        for crop_idx in range(n_crops):
+            crop_keep = base_keep + (1 if crop_idx < remainder else 0)
+            crop_keep = min(crop_keep, crop_len)
+            if crop_keep <= 0:
+                continue
+
+            crop_start = img_start + crop_idx * crop_len
+            crop_end = crop_start + crop_len
+            raw_image_states = last_layer_state[0][crop_start:crop_end].float()
+            image_states = F.normalize(raw_image_states, dim=-1)
+            h_residual = image_states.clone()
+            source_energy_raw = (h_residual * h_residual).sum(dim=-1).clamp_min_(0.0)
+            C = text_states @ h_residual.T if has_text and text_states is not None else None
+
+            refresh_stride, three_row_exact_refresh = self._get_refresh_stride(
+                dive_config, int(text_source.shape[0]), int(crop_len), int(crop_keep)
+            )
+
+            if has_text and C is not None:
+                (
+                    selected,
+                    initial_task_align,
+                    initial_support,
+                    refresh_count,
+                ) = _dive31_select_text_no_dump_jit(
+                    h_residual,
+                    source_energy_raw,
+                    C,
+                    int(crop_keep),
+                    int(task_topm),
+                    task_lambda,
+                    ortho_eta,
+                    task_eta,
+                    int(refresh_stride),
+                    self._EPS,
+                )
+                total_refresh_count += int(refresh_count)
+                (
+                    retained_local,
+                    halo_swaps,
+                    support_gate_open,
+                    support_value,
+                ) = self._semantic_halo_repair(
+                    selected,
+                    selected,
+                    initial_task_align,
+                    initial_support,
+                    crop_len,
+                    int(crop_keep),
+                )
+                total_halo_swaps += int(halo_swaps)
+                any_support_gate_open = any_support_gate_open or bool(support_gate_open)
+                support_values.append(float(support_value))
+            else:
+                retained_local = _dive15_select_no_text_jit(
+                    h_residual,
+                    source_energy_raw,
+                    int(crop_keep),
+                    ortho_eta,
+                    self._EPS,
+                )
+
+            retained_chunks.append(retained_local.long().sort().values + crop_start)
+
+        self._profile_mark(profile_enabled, device, marks, "done")
+        if profile_enabled:
+            self.last_selector_profile = {
+                "method": self._DIVE_NAME,
+                "keep_count": int(keep_total),
+                "img_len": int(img_len),
+                "crop_token_length": int(crop_len),
+                "num_crops": int(n_crops),
+                "per_crop_base_keep": int(base_keep),
+                "per_crop_remainder": int(remainder),
+                "text_len": int(text_source.shape[0]),
+                "task_refresh_stride": int(refresh_stride),
+                "task_refresh_count": int(total_refresh_count),
+                "three_row_exact_refresh": bool(three_row_exact_refresh),
+                "semantic_halo_swaps": int(total_halo_swaps),
+                "semantic_support": max(support_values) if support_values else 0.0,
+                "support_gate_open": bool(any_support_gate_open),
+                "support_gate_policy": "budget_upper_bound",
+                "no_item_sync": True,
+                "scripted_loop": True,
+                "dump_diagnostics": False,
+                "crop_wise": True,
+                "init_ms": self._profile_elapsed(profile_enabled, device, marks, "start", "init"),
+                "loop_ms": self._profile_elapsed(profile_enabled, device, marks, "init", "done"),
+                "total_ms": self._profile_elapsed(profile_enabled, device, marks, "start", "done"),
+            }
+
+        if not retained_chunks:
+            return torch.empty(0, device=device, dtype=torch.long)
+        return torch.cat(retained_chunks, dim=0)
 
     def _select_tokens_no_dump(
         self, config: LlamaConfig, last_layer_state: torch.Tensor, any_states=None
@@ -799,7 +996,7 @@ class DIVE(LlamaModel):
                         and seq_length > 1
                     ):
                         device = hidden_states.device
-                        last_layer_state = self.norm(prev_layer_outputs[0])
+                        last_layer_state = self.norm(prev_layer_outputs[0]).to(device)
                         if self.config.text_length is not None:
                             img_len = last_layer_state.shape[1] - self.config.text_length
                         retained_idx = self._select_tokens(
