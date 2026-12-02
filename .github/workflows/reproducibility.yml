@@ -1,0 +1,82 @@
+name: Reproducibility baseline
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  cpu-baseline:
+    name: CPU compile, parity, and shell checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+          cache: pip
+
+      # The CPU wheels match the pinned runtime pair in pyproject.toml
+      # (torch 2.1.2 / torchvision 0.16.2); no runtime versions are upgraded.
+      # Install only the dependencies needed by package import and parity.
+      # The editable install stays --no-deps so training, service, quantization,
+      # and other large optional paths are not pulled into this CPU job.
+      - name: Install pinned CPU test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install \
+            --index-url https://download.pytorch.org/whl/cpu \
+            torch==2.1.2 torchvision==0.16.2
+          python -m pip install \
+            numpy==1.26.4 \
+            Pillow \
+            requests \
+            transformers==4.37.2 \
+            tokenizers==0.15.1 \
+            pytest==8.3.5
+          python -m pip install --no-deps -e .
+
+      - name: Report environment
+        run: python scripts/environment_report.py
+
+      - name: Compile Python modules
+        run: python -m compileall llava scripts
+
+      - name: Import model package
+        run: python -c "import llava; from llava.model.language_model.dive import DIVE; print(DIVE.__name__)"
+
+      - name: Run CPU parity tests
+        run: python -m pytest tests/parity
+
+      - name: Run evaluation shell regression
+        run: bash tests/shell/test_eval_scripts.sh
+
+      - name: Check whitespace errors against baseline
+        env:
+          HEAD_SHA: ${{ github.sha }}
+          EVENT_BEFORE: ${{ github.event.before }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
+            BASE_SHA="${PR_BASE_SHA}"
+          else
+            BASE_SHA="${EVENT_BEFORE}"
+          fi
+          # Initial pushes have an all-zero before SHA.  Full checkout normally
+          # makes the selected range available; fall back to a local parent or
+          # root only if the event-provided SHA is not present.
+          if [[ -z "${BASE_SHA}" || "${BASE_SHA}" =~ ^0+$ ]] || \
+             ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+            if PARENT_SHA="$(git rev-parse --verify "${HEAD_SHA}^" 2>/dev/null)"; then
+              BASE_SHA="${PARENT_SHA}"
+            else
+              BASE_SHA="$(git rev-list --max-parents=0 "${HEAD_SHA}")"
+            fi
+          fi
+          git diff --check "${BASE_SHA}" "${HEAD_SHA}"
