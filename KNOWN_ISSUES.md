@@ -48,8 +48,8 @@ A: uniform KV-cache lengths plus original-position continuity).
 Test evidence (CPU only, no weights):
 
 ```
-tests/parity/test_dive_kv_cache.py  16 passed
-tests/parity (whole directory)      95 passed
+tests/parity/test_dive_kv_cache.py  17 passed
+tests/parity (whole directory)      96 passed
 ```
 
 The new file asserts the uniform lengths, the pruned maximum, the
