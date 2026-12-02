@@ -38,6 +38,9 @@ from transformers.modeling_outputs import CausalLMOutputWithPast  # noqa: E402
 from tests.parity import dive_parity_common as common  # noqa: E402
 from llava.model.language_model.configuration_llama import LlamaConfig  # noqa: E402
 from llava.model.language_model.dive import DIVE  # noqa: E402
+from llava.model.language_model.llava_llama import (  # noqa: E402
+    LlavaLlamaForCausalLM,
+)
 
 IMG_START = 35
 IMG_LEN = 576
@@ -72,6 +75,8 @@ def _build_model(
         max_position_embeddings=4096,
     )
     config.use_cache = use_cache
+    config.bos_token_id = 1
+    config.eos_token_id = None
     config.DIVE_config = {
         "K": prune_layer,
         "image_token_start_index": img_start,
@@ -725,3 +730,192 @@ def test_generate_smoke_does_not_raise():
     )
     assert generated.shape == (1, FULL_LEN + 3)
     assert generated.dtype == input_ids.dtype
+
+
+# --------------------------------------------------------------------------- #
+#  Real LlavaLlamaForCausalLM generate/prepare path                           #
+# --------------------------------------------------------------------------- #
+class _TinyLlavaDiveForCausalLM(LlavaLlamaForCausalLM):
+    """Tiny LLaVA-shaped model that reuses the real generate/prepare methods.
+
+    ``LlavaLlamaForCausalLM.generate`` (the images/inputs_embeds path) and
+    ``LlavaLlamaForCausalLM.prepare_inputs_for_generation`` are the code paths the
+    GPU validation exercises, so the tests below run the real implementations on
+    tiny weights instead of a simplified wrapper. Only the module construction is
+    replaced (no PreTrainedModel init, no vision tower).
+    """
+
+    def __init__(self, model):
+        torch.nn.Module.__init__(self)
+        self.config = model.config
+        self.model = model
+        self.lm_head = torch.nn.Linear(
+            model.config.hidden_size, model.config.vocab_size, bias=False
+        )
+        self.generation_config = GenerationConfig(
+            pad_token_id=0,
+            bos_token_id=1,
+            eos_token_id=None,
+            max_new_tokens=2,
+            min_new_tokens=2,
+            do_sample=False,
+            use_cache=True,
+        )
+        self.warnings_issued = {}
+
+    def can_generate(self):
+        return True
+
+    def forward(
+        self,
+        input_ids=None,
+        attention_mask=None,
+        position_ids=None,
+        past_key_values=None,
+        inputs_embeds=None,
+        use_cache=None,
+        **kwargs,
+    ):
+        out = self.model(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            past_key_values=past_key_values,
+            inputs_embeds=inputs_embeds,
+            use_cache=use_cache,
+        )
+        return CausalLMOutputWithPast(
+            logits=self.lm_head(out.last_hidden_state),
+            past_key_values=out.past_key_values,
+        )
+
+
+def _spy_select_calls(model):
+    calls = []
+    original = model._select_tokens
+
+    def spy(*args, **kwargs):
+        calls.append(int(args[1].shape[1]))
+        return original(*args, **kwargs)
+
+    model._select_tokens = spy
+    return calls
+
+
+def _record_forwards(model):
+    """Per-forward (sequence length, cache lengths) as seen by DIVE.forward."""
+    records = []
+    original = model.forward
+
+    def forward(*args, **kwargs):
+        out = original(*args, **kwargs)
+        if kwargs.get("inputs_embeds") is not None:
+            seq_length = kwargs["inputs_embeds"].shape[1]
+        elif kwargs.get("input_ids") is not None:
+            seq_length = kwargs["input_ids"].shape[1]
+        else:
+            seq_length = None
+        records.append((seq_length, _cache_lengths(out.past_key_values)))
+        return out
+
+    model.forward = forward
+    return records
+
+
+@pytest.mark.parametrize("uniform", [True, False])
+def test_llava_generate_prepare_path_does_not_reprune(uniform):
+    """The real LLaVA generate path must decode 1 token at a time, never re-prune.
+
+    GPU validation of ``dcd3bc6`` showed that with ``uniform_kv_cache=True`` the
+    pruned cache is shorter than the token history, so
+    ``prepare_inputs_for_generation`` used the cached length and resent the
+    previous ids: the first decode forward had ``seq_length=2`` and re-entered the
+    selector, crashing on the 576-token visual span. This reproduces the real
+    ``LlavaLlamaForCausalLM.generate``/``prepare_inputs_for_generation`` path.
+    """
+    model = _build_model(uniform=uniform)
+    harness = _TinyLlavaDiveForCausalLM(model)
+    select_calls = _spy_select_calls(model)
+    forwards = _record_forwards(model)
+
+    input_ids = torch.randint(3, 60, (1, FULL_LEN))
+    with _capture_positions(model) as positions:
+        generated = harness.generate(
+            inputs=input_ids,
+            attention_mask=torch.ones(1, FULL_LEN, dtype=torch.long),
+            max_new_tokens=3,
+            min_new_tokens=3,
+            do_sample=False,
+        )
+
+    # Prefill prunes exactly once; the two decode forwards must not re-enter.
+    assert select_calls == [FULL_LEN], "selector must run on prefill only"
+    assert len(forwards) == 3
+    assert forwards[0][0] == FULL_LEN
+    assert [record[0] for record in forwards[1:]] == [1, 1], (
+        "decode forwards must carry a single new token, not re-sent cached ids"
+    )
+
+    if uniform:
+        assert forwards[0][1] == [PRUNED_LEN] * 3
+        assert [record[1] for record in forwards[1:]] == [
+            [PRUNED_LEN + 1] * 3,
+            [PRUNED_LEN + 2] * 3,
+        ]
+        # Layer 0 of each decode step sees the original RoPE axis.
+        assert positions[3].tolist() == [[NEXT_POSITION]]
+        assert positions[6].tolist() == [[NEXT_POSITION + 1]]
+        assert model._dive_next_position_id == NEXT_POSITION + 2
+    else:
+        assert forwards[0][1] == [FULL_LEN, PRUNED_LEN, PRUNED_LEN]
+        assert forwards[1][1] == [FULL_LEN + 1, PRUNED_LEN + 1, PRUNED_LEN + 1]
+
+    # `inputs_embeds` generation returns the dummy BOS id plus the new tokens.
+    assert generated.shape == (1, 1 + 3)
+
+
+def test_llava_prepare_drops_already_cached_ids():
+    """Focused check of ``LlavaLlamaForCausalLM.prepare_inputs_for_generation``."""
+    model = _build_model(uniform=True)
+    out = _prefill(model)
+    harness = _TinyLlavaDiveForCausalLM(model)
+
+    prepared = harness.prepare_inputs_for_generation(
+        torch.ones(1, 2, dtype=torch.long),
+        past_key_values=out.past_key_values,
+        attention_mask=torch.ones(1, FULL_LEN + 1, dtype=torch.long),
+    )
+    assert prepared["input_ids"].shape == (1, 1), (
+        "the already-cached dummy/generated id must be dropped using the model's "
+        "original-position hand-off, not the shorter pruned cache length"
+    )
+    assert prepared["position_ids"].tolist() == [[NEXT_POSITION]]
+    assert prepared["past_key_values"] is out.past_key_values
+
+
+def test_decode_forward_does_not_reenter_selector():
+    """A >1-token decode forward must not prune again (defensive DIVE guard)."""
+    model = _build_model(uniform=True)
+    out = _prefill(model)
+    select_calls = _spy_select_calls(model)
+
+    with torch.no_grad():
+        decoded = model(
+            inputs_embeds=torch.zeros(1, 2, 16),
+            position_ids=torch.tensor([[NEXT_POSITION, NEXT_POSITION + 1]]),
+            past_key_values=out.past_key_values,
+            use_cache=True,
+        )
+    assert select_calls == []
+    assert _cache_lengths(decoded.past_key_values) == [PRUNED_LEN + 2] * 3
+
+
+def test_text_only_forward_does_not_prune_when_span_absent():
+    """A DIVE-configured model must not touch the selector without the image span."""
+    model = _build_model(uniform=True)
+    select_calls = _spy_select_calls(model)
+
+    with torch.no_grad():
+        out = model(inputs_embeds=_prefill_embeds(6), use_cache=True)
+    assert select_calls == []
+    assert _cache_lengths(out.past_key_values) == [6] * 3

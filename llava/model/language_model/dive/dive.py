@@ -447,6 +447,24 @@ class DIVE(LlamaModel):
             f"{type(past_key_values).__name__}"
         )
 
+    def _prune_span_present(self, prev_layer_outputs, img_start, img_len, seq_length):
+        """Whether the whole visual span is part of *this* forward.
+
+        Pruning may only run when the span it indexes exists in the current
+        ``hidden_states``: a decode step (or a chunk that does not cover the
+        image span) can have ``seq_length > 1`` without holding the visual
+        tokens, and the selector would then index missing rows.
+        """
+        if prev_layer_outputs is None:
+            return False
+        if self.config.text_length is not None:
+            img_len = prev_layer_outputs[0].shape[1] - self.config.text_length
+        return (
+            int(img_start) >= 0
+            and int(img_len) > 0
+            and int(img_start) + int(img_len) <= int(seq_length)
+        )
+
     def _profile_mark(self, enabled, device, marks, name):
         if not enabled:
             return
@@ -1313,6 +1331,9 @@ class DIVE(LlamaModel):
                         prev_layer_outputs is not None
                         and decoder_layer.self_attn.layer_idx == prune_layer
                         and seq_length > 1
+                        and self._prune_span_present(
+                            prev_layer_outputs, img_start, img_len, seq_length
+                        )
                     ):
                         device = hidden_states.device
                         last_layer_state = self.norm(prev_layer_outputs[0]).to(device)
