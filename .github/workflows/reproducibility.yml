@@ -1,0 +1,54 @@
+name: Reproducibility baseline
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  cpu-baseline:
+    name: CPU compile, parity, and shell checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+          cache: pip
+
+      # Keep the runtime versions aligned with pyproject.toml.  The CPU index
+      # prevents a GPU wheel or a model download from entering this job.
+      - name: Install pinned CPU test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install \
+            --index-url https://download.pytorch.org/whl/cpu \
+            torch==2.1.2 torchvision==0.16.2
+          python -m pip install \
+            numpy==1.26.4 \
+            transformers==4.37.2 \
+            tokenizers==0.15.1 \
+            pytest==8.3.5
+          python -m pip install --no-deps -e .
+
+      - name: Report environment
+        run: python scripts/environment_report.py
+
+      - name: Compile Python modules
+        run: python -m compileall llava scripts
+
+      - name: Import model package
+        run: python -c "import llava; from llava.model.language_model.dive import DIVE; print(DIVE.__name__)"
+
+      - name: Run CPU parity tests
+        run: python -m pytest tests/parity
+
+      - name: Run evaluation shell regression
+        run: bash tests/shell/test_eval_scripts.sh
+
+      - name: Check whitespace errors
+        run: git diff --check
