@@ -1,5 +1,7 @@
 import json
 from argparse import ArgumentParser
+import numpy as np
+import random
 import torch
 import os
 import json
@@ -44,7 +46,17 @@ def configure_DIVE(model, args):
             model.get_model().config.DIVE_config = None
 
 
+def set_seed(seed):
+    """Seed python/numpy/torch so that a re-run of the same command matches."""
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+
+
 def split_list(lst, n):
+    if n < 1:
+        raise ValueError(f"num_workers must be >= 1, got {n}")
     length = len(lst)
     avg = length // n  
     result = []  
@@ -54,7 +66,7 @@ def split_list(lst, n):
     return result
 
 def save_json(json_list,save_path):
-    with open(save_path, 'w') as file:
+    with open(save_path, 'w', encoding='utf-8') as file:
         json.dump(json_list, file,indent=4)
 
 def _get_args():
@@ -66,10 +78,15 @@ def _get_args():
     parser.add_argument("--model_base", type=str, default=None)
     parser.add_argument("--save_name", type=str, default="llava1_5_7b")
     parser.add_argument("--conv_mode", type=str, default="vicuna_v1")
-    parser.add_argument("--num_workers", type=int, default=8)
+    parser.add_argument("--num_workers", type=int, default=1,
+                        help="must be 1: eval_worker only generates worker 0 while the result assembly expects every worker, so >1 drops samples or crashes")
     parser.add_argument("--temperature", type=float, default=0.0)
-    parser.add_argument("--top_p", type=float, default=None)
+    parser.add_argument("--top_p", type=float, default=1.0)
     parser.add_argument("--num_beams", type=int, default=1)
+    parser.add_argument("--max_new_tokens", type=int, default=128)
+    # Greedy decoding (temperature 0) is deterministic, but seeding keeps
+    # sampling runs and any nondeterministic kernel behaviour reproducible too.
+    parser.add_argument("--seed", type=int, default=0)
 
     parser.add_argument('--attn_implementation', type=str, default='flash_attention_2', help='attn_implementation')
     parser.add_argument('--sparse', default=False, action='store_true', help='sparse')
@@ -93,6 +110,7 @@ num_all = {"IIIT5K":0,"svt":0,"IC13_857":0,"IC15_1811":0,"svtp":0,"ct80":0,"coco
 
 def eval_worker(args, data, eval_id, output_queue):
     print(f"Process {eval_id} start.")
+    set_seed(args.seed)
     device = f"cuda:{eval_id}"
     disable_torch_init()
     model_path = os.path.expanduser(args.model_path)
@@ -140,7 +158,7 @@ def eval_worker(args, data, eval_id, output_queue):
                 temperature=args.temperature,
                 top_p=args.top_p,
                 num_beams=args.num_beams,
-                max_new_tokens=128,
+                max_new_tokens=args.max_new_tokens,
                 use_cache=True)
         
         input_token_len = input_ids.shape[1]
@@ -162,14 +180,25 @@ def eval_worker(args, data, eval_id, output_queue):
 if __name__=="__main__":
     multiprocessing.set_start_method('spawn')
     args = _get_args()
-    
+    set_seed(args.seed)
+
+    if args.num_workers != 1:
+        raise SystemExit(
+            f"ERROR: --num_workers must be 1 (got {args.num_workers}). model_vqa_ocrbench.py "
+            "only runs eval_worker on worker 0 while the result assembly expects every "
+            "worker, so multi-worker runs silently drop samples or crash. Run one process "
+            "per benchmark instead."
+        )
+
+    os.makedirs(args.output_folder, exist_ok=True)
+
     if os.path.exists(os.path.join(args.output_folder,f"{args.save_name}.json")):
         data_path = os.path.join(args.output_folder,f"{args.save_name}.json")
         print(f"output_path:{data_path} exist! Only generate the results that were not generated in {data_path}.")
     else:
         data_path = args.OCRBench_file
 
-    with open(data_path, "r") as f:
+    with open(data_path, "r", encoding="utf-8") as f:
         data = json.load(f)
     
     data_list = split_list(data, args.num_workers)
