@@ -1,0 +1,418 @@
+"""CPU regression tests for DIVE issue #4: KV cache lengths and positions.
+
+GitHub issue #4: after pruning at layer ``K`` the cache used to be mixed - layers
+``< K`` held the full unpruned prefill while layers ``>= K`` held the pruned
+sequence - and decode positions restarted from the *pruned* length although the
+cached keys carry original RoPE positions. The fix (option A) slices the cache of
+layers ``< K`` by ``keep_indices`` (``uniform_kv_cache=True``, the default) and
+continues decode positions from ``max(keep_indices) + 1``.
+
+The tiny 3-layer probe reproduces the numbers from the issue exactly:
+
+* prefill: ``[631, 119, 119]`` before, ``[119, 119, 119]`` after
+* one decode step: ``[632, 120, 120]`` before, ``[120, 120, 120]`` after
+
+``uniform_kv_cache=False`` restores the historical mixed cache and the old
+position scheme (positions keyed off the cache length) so old numbers remain
+reproducible for debugging. Prefill logits must be byte-identical either way;
+decode logits are allowed to change because positions now stay on the original
+axis. No GPU, weights or datasets are needed.
+"""
+
+import contextlib
+
+import pytest
+
+torch = pytest.importorskip("torch", reason="DIVE KV cache tests require CPU torch")
+
+from transformers.cache_utils import DynamicCache  # noqa: E402
+from transformers.generation import GenerationConfig, GenerationMixin  # noqa: E402
+from transformers.modeling_outputs import CausalLMOutputWithPast  # noqa: E402
+
+from tests.parity import dive_parity_common as common  # noqa: E402
+from llava.model.language_model.configuration_llama import LlamaConfig  # noqa: E402
+from llava.model.language_model.dive import DIVE  # noqa: E402
+
+IMG_START = 35
+IMG_LEN = 576
+TEXT_SUFFIX = 20
+BUDGET = 64
+FULL_LEN = IMG_START + IMG_LEN + TEXT_SUFFIX  # 631, the unpruned prefill
+PRUNED_LEN = IMG_START + BUDGET + TEXT_SUFFIX  # 119, the pruned sequence
+# The trailing text-suffix tokens keep their original positions, so the last
+# kept index is FULL_LEN - 1 and the next original position is FULL_LEN.
+NEXT_POSITION = FULL_LEN
+
+
+def _build_model(uniform=True, num_layers=3, use_cache=True):
+    config = LlamaConfig(
+        vocab_size=64,
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=num_layers,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        max_position_embeddings=4096,
+    )
+    config.use_cache = use_cache
+    config.DIVE_config = {
+        "K": 1,
+        "image_token_start_index": IMG_START,
+        "image_token_length": IMG_LEN,
+        "max_num_trunction": BUDGET,
+        "reduction_ratio": common.DEFAULT_RATIO,
+        "pivot_image_token": 4,
+        "pivot_text_token": 4,
+        "uniform_kv_cache": uniform,
+    }
+    config.text_length = IMG_START + TEXT_SUFFIX
+    return DIVE(config).eval()
+
+
+def _prefill_embeds():
+    return common.make_tiny_model_state(FULL_LEN, 16)
+
+
+def _cache_lengths(past_key_values):
+    return [cache[0].shape[2] for cache in past_key_values]
+
+
+def _decode(model, past_key_values, steps=1):
+    outputs = []
+    with torch.no_grad():
+        for index in range(steps):
+            out = model(
+                inputs_embeds=torch.zeros(1, 1, 16),
+                past_key_values=past_key_values,
+                use_cache=True,
+            )
+            past_key_values = out.past_key_values
+            outputs.append(out)
+    return past_key_values, outputs
+
+
+def _prefill(model):
+    with torch.no_grad():
+        return model(inputs_embeds=_prefill_embeds(), use_cache=True)
+
+
+@contextlib.contextmanager
+def _capture_positions(model):
+    """Record the ``position_ids`` each decoder layer actually receives."""
+    records = []
+    originals = []
+    for layer in model.layers:
+        original = layer.forward
+        originals.append((layer, original))
+
+        def wrapped(*args, _original=original, **kwargs):
+            position_ids = kwargs.get("position_ids")
+            if position_ids is None and len(args) > 2:
+                position_ids = args[2]
+            records.append(None if position_ids is None else position_ids.detach().clone())
+            return _original(*args, **kwargs)
+
+        layer.forward = wrapped
+    try:
+        yield records
+    finally:
+        for layer, original in originals:
+            layer.forward = original
+
+
+# --------------------------------------------------------------------------- #
+#  Cache lengths                                                              #
+# --------------------------------------------------------------------------- #
+def test_prefill_cache_is_uniform_at_pruned_length():
+    model = _build_model(uniform=True)
+    out = _prefill(model)
+
+    assert out.last_hidden_state.shape[:2] == (1, PRUNED_LEN)
+    assert _cache_lengths(out.past_key_values) == [PRUNED_LEN] * 3
+
+
+def test_decode_cache_is_uniform_at_pruned_length_plus_one():
+    model = _build_model(uniform=True)
+    out = _prefill(model)
+    past_key_values, _ = _decode(model, out.past_key_values)
+
+    assert _cache_lengths(past_key_values) == [PRUNED_LEN + 1] * 3
+
+
+def test_max_cache_length_equals_pruned_length():
+    """The memory win of pruning must apply to every layer, not just layers >= K."""
+    model = _build_model(uniform=True)
+    out = _prefill(model)
+
+    lengths = _cache_lengths(out.past_key_values)
+    assert max(lengths) == PRUNED_LEN
+    assert max(lengths) < FULL_LEN
+    assert sum(lengths) == 3 * PRUNED_LEN
+
+
+def test_uniform_kv_cache_false_reproduces_mixed_lengths():
+    """The opt-out must reproduce the historical numbers from issue #4."""
+    model = _build_model(uniform=False)
+    out = _prefill(model)
+    assert _cache_lengths(out.past_key_values) == [FULL_LEN, PRUNED_LEN, PRUNED_LEN]
+
+    past_key_values, _ = _decode(model, out.past_key_values)
+    assert _cache_lengths(past_key_values) == [FULL_LEN + 1, PRUNED_LEN + 1, PRUNED_LEN + 1]
+
+
+def test_uniform_kv_cache_none_keeps_the_fix():
+    """``None`` from a YAML/JSON template must not silently disable the fix."""
+    model = _build_model(uniform=None)
+    out = _prefill(model)
+    assert _cache_lengths(out.past_key_values) == [PRUNED_LEN] * 3
+
+
+def test_uniform_kv_cache_false_keeps_original_position_scheme():
+    """The opt-out restores positions keyed off the (mixed) cache length."""
+    model = _build_model(uniform=False)
+    out = _prefill(model)
+    assert model._dive_next_position_id is None
+
+    with _capture_positions(model) as records:
+        with torch.no_grad():
+            model(
+                inputs_embeds=torch.zeros(1, 1, 16),
+                past_key_values=out.past_key_values,
+                use_cache=True,
+            )
+    assert int(records[0].item()) == FULL_LEN
+
+
+def test_prefill_logits_unchanged_by_switch():
+    """Prefill numerics do not depend on the cache-length fix (parity with main)."""
+    fixed = _build_model(uniform=True)
+    legacy = _build_model(uniform=False)
+    legacy.load_state_dict(fixed.state_dict())
+
+    fixed_out = _prefill(fixed)
+    legacy_out = _prefill(legacy)
+
+    assert fixed_out.last_hidden_state.shape == legacy_out.last_hidden_state.shape
+    assert torch.equal(fixed_out.last_hidden_state, legacy_out.last_hidden_state), (
+        "prefill logits must not change: option A only rewrites the cache after "
+        "the pruning math"
+    )
+
+
+def test_decode_runs_under_both_modes():
+    """A decode step must not raise under either cache scheme (shapes/mask)."""
+    for uniform in (True, False):
+        model = _build_model(uniform=uniform)
+        out = _prefill(model)
+        past_key_values, decoded = _decode(model, out.past_key_values, steps=1)
+        assert decoded[0].last_hidden_state.shape == (1, 1, 16)
+        expected_past = PRUNED_LEN if uniform else FULL_LEN
+        assert _cache_lengths(past_key_values)[0] == expected_past + 1
+
+
+def test_generate_smoke_does_not_raise():
+    model = _build_model(uniform=True)
+    wrapped = _TinyDiveForCausalLM(model)
+    input_ids = torch.randint(3, 60, (1, FULL_LEN))
+    attention_mask = torch.ones_like(input_ids)
+
+    generated = wrapped.generate(
+        input_ids,
+        attention_mask=attention_mask,
+        max_new_tokens=3,
+        do_sample=False,
+    )
+    assert generated.shape == (1, FULL_LEN + 3)
+    assert generated.dtype == input_ids.dtype
+
+
+# --------------------------------------------------------------------------- #
+#  Position continuity                                                        #
+# --------------------------------------------------------------------------- #
+def test_first_decode_uses_max_keep_index_plus_one():
+    model = _build_model(uniform=True)
+    with _capture_positions(model) as records:
+        out = _prefill(model)
+    # Prefill still spans the original span; only the pruning layer's own
+    # position_ids are the kept indices (checked indirectly by the cache shape).
+    assert records[-1] is not None
+    assert int(records[-1].max()) == FULL_LEN - 1
+    assert model._dive_next_position_id == NEXT_POSITION
+
+    with _capture_positions(model) as records:
+        _decode(model, out.past_key_values, steps=1)
+    assert records[0].tolist() == [[NEXT_POSITION]]
+
+
+def test_subsequent_decode_positions_increment():
+    model = _build_model(uniform=True)
+    out = _prefill(model)
+    past_key_values = out.past_key_values
+
+    seen = []
+    for _ in range(3):
+        with _capture_positions(model) as records:
+            with torch.no_grad():
+                step = model(
+                    inputs_embeds=torch.zeros(1, 1, 16),
+                    past_key_values=past_key_values,
+                    use_cache=True,
+                )
+            past_key_values = step.past_key_values
+        seen.append(int(records[0].item()))
+
+    assert seen == [NEXT_POSITION, NEXT_POSITION + 1, NEXT_POSITION + 2]
+    assert model._dive_next_position_id == NEXT_POSITION + 3
+
+
+def test_explicit_position_ids_are_not_overridden():
+    model = _build_model(uniform=True)
+    out = _prefill(model)
+
+    with _capture_positions(model) as records:
+        with torch.no_grad():
+            model(
+                inputs_embeds=torch.zeros(1, 1, 16),
+                position_ids=torch.tensor([[500]], dtype=torch.long),
+                past_key_values=out.past_key_values,
+                use_cache=True,
+            )
+    assert records[0].tolist() == [[500]]
+
+
+def test_position_state_resets_between_sequences():
+    model = _build_model(uniform=True)
+    out = _prefill(model)
+    _decode(model, out.past_key_values, steps=1)
+    assert model._dive_next_position_id == NEXT_POSITION + 1
+
+    # A fresh sequence (no past cache) must start at position 0 again instead of
+    # reusing the previous generation's position.
+    with _capture_positions(model) as records:
+        fresh = _prefill(model)
+    # Layer 0 runs before the pruning layer, so it sees the full original span.
+    assert records[0].tolist() == [list(range(FULL_LEN))]
+    assert model._dive_next_position_id == NEXT_POSITION
+    assert _cache_lengths(fresh.past_key_values) == [PRUNED_LEN] * 3
+
+
+def test_position_state_is_reset_at_forward_start():
+    model = _build_model(uniform=True)
+    model._dive_next_position_id = 12345
+
+    with _capture_positions(model) as records:
+        _prefill(model)
+    # The prefill's first layer sees positions starting at 0, not 12345.
+    assert records[0] is not None
+    assert int(records[0][0, 0].item()) == 0
+
+
+def test_chunked_forward_slices_only_the_current_portion():
+    """Past tokens must survive; only current-forward entries are re-indexed."""
+    model = _build_model(uniform=True)
+    past, seq = 5, 10
+    keep = torch.tensor([0, 3, 7], dtype=torch.long)
+    total = past + seq
+
+    def make_cache():
+        cache = DynamicCache()
+        for layer_idx in range(2):
+            steps = torch.arange(total, dtype=torch.float32).view(1, 1, total, 1)
+            cache.update(steps + layer_idx * 100, steps + layer_idx * 100, layer_idx)
+        return cache
+
+    cache = make_cache()
+    returned = model._uniformize_past_key_values(cache, keep, past, seq, prune_layer=1)
+    assert returned is cache
+    # Layer 0 (before K): 5 untouched past entries + the 3 kept current ones.
+    assert cache.key_cache[0].shape[2] == past + keep.numel()
+    expected = list(range(past)) + [past + int(index) for index in keep]
+    assert cache.key_cache[0].squeeze().tolist() == [float(index) for index in expected]
+    assert cache.value_cache[0].squeeze().tolist() == [float(index) for index in expected]
+    # Layer 1 is at/after K and is written with the pruned sequence later.
+    assert cache.key_cache[1].shape[2] == total
+    assert cache.seen_tokens == past + keep.numel()
+
+
+def test_legacy_tuple_cache_is_rebuilt_defensively():
+    model = _build_model(uniform=True)
+    past, seq = 2, 4
+    keep = torch.tensor([1, 3], dtype=torch.long)
+    total = past + seq
+    values = torch.arange(total, dtype=torch.float32).view(1, 1, total, 1)
+    legacy = ((values, values), (values + 10, values + 10))
+
+    rebuilt = model._uniformize_past_key_values(legacy, keep, past, seq, prune_layer=1)
+    assert isinstance(rebuilt, tuple) and len(rebuilt) == 2
+    assert rebuilt[0][0].shape[2] == past + keep.numel()
+    expected = list(range(past)) + [past + int(index) for index in keep]
+    assert rebuilt[0][0].squeeze().tolist() == [float(index) for index in expected]
+    # Entries at/after K are left for the pruning layer to write.
+    assert rebuilt[1][0].shape[2] == total
+
+
+def test_unsupported_cache_type_raises_clearly():
+    model = _build_model(uniform=True)
+    with pytest.raises(TypeError, match="uniform_kv_cache"):
+        model._uniformize_past_key_values(
+            object(), torch.tensor([0], dtype=torch.long), 0, 1, prune_layer=1
+        )
+
+
+class _TinyDiveForCausalLM(GenerationMixin, torch.nn.Module):
+    """Minimal LM head + ``prepare_inputs_for_generation`` for the ``generate`` smoke."""
+
+    def __init__(self, model):
+        super().__init__()
+        self.model = model
+        self.lm_head = torch.nn.Linear(
+            model.config.hidden_size, model.config.vocab_size, bias=False
+        )
+        self.config = model.config
+        self.generation_config = GenerationConfig(
+            pad_token_id=0, eos_token_id=63, max_new_tokens=3, do_sample=False, use_cache=True
+        )
+        self.main_input_name = "input_ids"
+        self.device = torch.device("cpu")
+
+    def can_generate(self):
+        return True
+
+    def get_input_embeddings(self):
+        return self.model.embed_tokens
+
+    def get_output_embeddings(self):
+        return self.lm_head
+
+    def forward(
+        self,
+        input_ids=None,
+        attention_mask=None,
+        position_ids=None,
+        past_key_values=None,
+        use_cache=None,
+        **kwargs,
+    ):
+        out = self.model(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            past_key_values=past_key_values,
+            use_cache=use_cache,
+        )
+        return CausalLMOutputWithPast(
+            logits=self.lm_head(out.last_hidden_state),
+            past_key_values=out.past_key_values,
+        )
+
+    def prepare_inputs_for_generation(
+        self, input_ids, past_key_values=None, attention_mask=None, **kwargs
+    ):
+        if past_key_values is not None:
+            input_ids = input_ids[:, -1:]
+        return {
+            "input_ids": input_ids,
+            "attention_mask": attention_mask,
+            "past_key_values": past_key_values,
+            "use_cache": True,
+        }

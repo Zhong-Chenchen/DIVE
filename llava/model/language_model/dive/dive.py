@@ -56,16 +56,42 @@ Optional config keys (``DIVE_config``) in addition to the historical set
     the whole image span (no per-crop budget split). ``None`` (an unset value
     coming from a YAML/JSON template) keeps the paper path, so the branch cannot
     be disabled by accident.
+``uniform_kv_cache`` (default ``True``)
+    Slice the KV cache of the layers before ``K`` down to the kept positions at
+    the pruning point, so every layer caches the pruned length. Only an explicit
+    ``False`` restores the historical mixed-length cache (layers ``< K`` keep the
+    full unpruned prefill) for parity/debug runs; ``None`` keeps the fix.
 
-Known issues
-------------
-KV cache length across the pruning layer: layers before ``K`` cache the
-unpruned key/value length while layers ``>= K`` cache the pruned length (a 3-layer
-probe gives ``[631, 119, 119]`` after prefill and ``[632, 120, 120]`` after one
-decode step). This is pre-existing historical behaviour and is preserved here on
-purpose so the paper numbers stay comparable; it is tracked as a correctness
-issue (Zhong-Chenchen/DIVE#4) rather than fixed in this model-parity change. See
-``KNOWN_ISSUES.md`` in the repository root for the reproduction.
+KV cache and position continuity across the pruning layer
+---------------------------------------------------------
+Pruning at layer ``K`` happens mid-forward, after layers ``< K`` already wrote
+``seq_length`` key/value pairs. Without further action a 3-layer probe caches
+``[631, 119, 119]`` after prefill and ``[632, 120, 120]`` after one decode step:
+the first layer holds the unpruned span, later layers the pruned one. Two things
+follow from that, and both are addressed here by default (issue #4, option A):
+
+1. uniform cache lengths (``uniform_kv_cache=True``): at the pruning point the
+   cached key/value of layers ``< K`` are sliced by ``keep_indices``. With a
+   non-empty incoming cache only the current-forward portion (offset by the past
+   length) is sliced, so previously cached tokens are untouched. The result is
+   ``[119, 119, 119]`` after prefill and ``[120, 120, 120]`` after one decode
+   step for the probe config, which also makes the memory win of pruning apply to
+   every layer instead of only the ones at or after ``K``.
+2. original-position continuity: after pruning the next original RoPE position
+   (``max(keep_indices) + 1``) is stored on the instance as
+   ``_dive_next_position_id``. A later forward with a non-empty cache and no
+   caller ``position_ids`` continues from it instead of restarting at the pruned
+   cache length (119 would be wrong when the last kept token carries position
+   118 but the cache also holds prefix/suffix tokens). The state resets whenever
+   a fresh sequence starts (``past_key_values is None`` / past length ``0``), and
+   explicitly supplied ``position_ids`` are never overridden.
+
+Limitations: batch size must be 1 (already asserted by the model), the cache is
+assumed to hold the whole current forward (a chunked prefill whose image span
+straddles chunks is not supported by the selector itself, which indexes the
+current chunk; positions continue from the stored original position but the
+prefix part of a split image span is not re-pruned). ``DynamicCache`` is handled
+in place and legacy tuple caches are rebuilt defensively.
 """
 
 import logging
@@ -231,8 +257,90 @@ class DIVE(LlamaModel):
 
     def __init__(self, config: LlamaConfig):
         self.last_attention = None
+        # Original-position hand-off across the pruning layer (issue #4).
+        self._dive_next_position_id = None
+        self._dive_position_state_warned = False
         super().__init__(config)
         self.config = config
+
+    def _uniform_kv_cache_enabled(self) -> bool:
+        """Whether the post-prune cache lengths are made uniform (issue #4 fix)."""
+        dive_config = getattr(self.config, "DIVE_config", None)
+        if not dive_config:
+            return True
+        value = dive_config.get("uniform_kv_cache", True)
+        return True if value is None else bool(value)
+
+    @staticmethod
+    def _slice_cache_tensor(tensor, keep_indices, past_key_values_length):
+        """Keep prior tokens and select ``keep_indices`` from the current chunk."""
+        past = int(past_key_values_length)
+        keep = keep_indices.reshape(-1).to(dtype=torch.long, device=tensor.device)
+        current = keep + past
+        if past == 0:
+            index = current
+        else:
+            index = torch.cat(
+                [torch.arange(past, device=tensor.device, dtype=torch.long), current]
+            )
+        return tensor.index_select(-2, index)
+
+    def _uniformize_past_key_values(
+        self,
+        past_key_values,
+        keep_indices,
+        past_key_values_length,
+        seq_length,
+        prune_layer,
+    ):
+        """Slice the cache of layers before ``K`` to ``keep_indices``.
+
+        Layers ``< prune_layer`` hold ``past_key_values_length + seq_length``
+        entries after their forward; the prior tokens are kept and only the
+        current-forward portion is re-indexed. Returns the cache to use for the
+        remaining layers (the same object for a ``DynamicCache``, a rebuilt tuple
+        for a legacy cache) or ``None`` when nothing needs to change.
+        """
+        if past_key_values is None or keep_indices is None:
+            return None
+        cached_length = int(past_key_values_length) + int(seq_length)
+        sliced_length = int(past_key_values_length) + int(keep_indices.numel())
+
+        def slice_entry(key, value):
+            if key is None or value is None:
+                return key, value
+            if key.shape[-2] != cached_length:
+                return key, value
+            return (
+                self._slice_cache_tensor(key, keep_indices, past_key_values_length),
+                self._slice_cache_tensor(value, keep_indices, past_key_values_length),
+            )
+
+        key_cache = getattr(past_key_values, "key_cache", None)
+        value_cache = getattr(past_key_values, "value_cache", None)
+        if key_cache is not None and value_cache is not None:
+            for layer_idx in range(min(int(prune_layer), len(key_cache))):
+                key_cache[layer_idx], value_cache[layer_idx] = slice_entry(
+                    key_cache[layer_idx], value_cache[layer_idx]
+                )
+            if hasattr(past_key_values, "seen_tokens"):
+                past_key_values.seen_tokens = sliced_length
+            return past_key_values
+
+        if isinstance(past_key_values, (tuple, list)):
+            rebuilt = []
+            for layer_idx, entry in enumerate(past_key_values):
+                key, value = entry[0], entry[1]
+                if layer_idx < int(prune_layer):
+                    key, value = slice_entry(key, value)
+                rebuilt.append((key, value))
+            return tuple(rebuilt) if isinstance(past_key_values, tuple) else rebuilt
+
+        raise TypeError(
+            "uniform_kv_cache supports transformers DynamicCache (key_cache/"
+            "value_cache) and legacy tuple caches, got "
+            f"{type(past_key_values).__name__}"
+        )
 
     def _profile_mark(self, enabled, device, marks, name):
         if not enabled:
@@ -984,14 +1092,40 @@ class DIVE(LlamaModel):
                 past_key_values = DynamicCache.from_legacy_cache(past_key_values)
             past_key_values_length = past_key_values.get_usable_length(seq_length)
 
+        uniform_kv_cache = self._uniform_kv_cache_enabled()
+        # A fresh sequence (no past) must not inherit positions from an earlier
+        # generation; pruning stores the next original position on the instance.
+        if past_key_values_length == 0:
+            self._dive_next_position_id = None
+
         if position_ids is None:
             device = input_ids.device if input_ids is not None else inputs_embeds.device
+            start = past_key_values_length
+            next_position_id = getattr(self, "_dive_next_position_id", None)
+            if past_key_values_length and uniform_kv_cache:
+                if next_position_id is not None:
+                    start = int(next_position_id)
+                    self._dive_next_position_id = start + seq_length
+                elif not self._dive_position_state_warned:
+                    self._dive_position_state_warned = True
+                    logger.warning(
+                        "DIVE: past_key_values is non-empty (%d tokens) but no "
+                        "original position was recorded by a pruning forward; "
+                        "falling back to the cache length for position_ids, "
+                        "which may re-use pruned RoPE positions.",
+                        past_key_values_length,
+                    )
             position_ids = torch.arange(
-                past_key_values_length,
-                seq_length + past_key_values_length,
+                start,
+                seq_length + start,
                 dtype=torch.long,
                 device=device,
             ).unsqueeze(0)
+        elif past_key_values_length and uniform_kv_cache:
+            # Caller-supplied positions are authoritative, but keep the stored
+            # hand-off in sync so a later auto-position forward stays continuous.
+            if getattr(self, "_dive_next_position_id", None) is not None:
+                self._dive_next_position_id = int(position_ids.max().item()) + 1
 
         if inputs_embeds is None:
             inputs_embeds = self.embed_tokens(input_ids)
@@ -1067,6 +1201,21 @@ class DIVE(LlamaModel):
                         keep_indices = self._build_keep_indices(
                             img_start, img_len, seq_length, retained_idx, device
                         )
+                        if use_cache and past_key_values is not None and uniform_kv_cache:
+                            # Layers < K already cached the unpruned current
+                            # forward; align them with the pruned sequence.
+                            updated_cache = self._uniformize_past_key_values(
+                                past_key_values,
+                                keep_indices,
+                                past_key_values_length,
+                                seq_length,
+                                prune_layer,
+                            )
+                            if updated_cache is not None:
+                                past_key_values = updated_cache
+                            self._dive_next_position_id = (
+                                int(keep_indices.max().item()) + 1
+                            )
                         hidden_states = self._merge_dropped_tokens(
                             hidden_states,
                             keep_indices,
