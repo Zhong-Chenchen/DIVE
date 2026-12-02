@@ -102,7 +102,17 @@ Option A (``uniform_kv_cache=True``, default):
    ``Cache`` object, on the cache itself. A later forward with a non-empty cache
    and no caller ``position_ids`` continues from it and advances; the state
    resets whenever a fresh sequence starts (``past_key_values is None`` / past
-   length ``0``); explicitly supplied ``position_ids`` are never overridden.
+   length ``0``). Caller-supplied ``position_ids`` are never replaced by this
+   hand-off - they only update it - but note that the pruning layer always
+   re-indexes ``position_ids`` to the kept original positions (that is how the
+   pruned tokens are skipped), including when the caller supplied them.
+
+If a cache arrives without a recorded hand-off (a legacy tuple reused by
+another instance, or an incremental prefill that has not reached the pruning
+forward yet), positions fall back to the cache length and a single warning per
+instance is logged when ``DIVE_config`` is set; a ``DIVE_config=None`` baseline
+never warns because it cannot prune and the cache length is already the right
+axis.
 
 The position state lives on the ``Cache`` when one is passed back (so a prefix
 cache reused by another instance stays correct), and on the model instance
@@ -129,7 +139,10 @@ generation instead of ``max_position_embeddings - pruned_length``.
 Other limitations: batch size must be 1 (already asserted by the model);
 ``DynamicCache`` is sliced in place and legacy tuple caches are rebuilt
 defensively (unreachable through ``forward``, which converts legacy caches
-first - kept for API safety).
+first - kept for API safety). The 2-D attention-mask branch of the pruning
+mask trim is not exercised by the CPU tests: ``_ASSUME_NO_PADDING`` drops 2-D
+masks before pruning for sdpa/eager, and the flash-attention-2 path keeps a 2-D
+mask only with padding, which this model does not support.
 """
 
 import logging
@@ -298,7 +311,6 @@ class DIVE(LlamaModel):
         # Original-position hand-off across the pruning layer (issue #4).
         self._dive_next_position_id = None
         self._dive_position_state_warned = False
-        self._dive_pruned_once = False
         super().__init__(config)
         self.config = config
 
@@ -1203,17 +1215,24 @@ class DIVE(LlamaModel):
                 if state is not None:
                     start = state
                     self._set_position_state(past_key_values, start + seq_length)
-                elif self._dive_pruned_once and not self._dive_position_state_warned:
-                    # A pruned cache from elsewhere lost the hand-off; positions
-                    # would restart at the pruned length (wrong RoPE axis).
+                elif (
+                    self.config.DIVE_config is not None
+                    and not self._dive_position_state_warned
+                ):
+                    # No hand-off exists for this cache: it came from another
+                    # instance (e.g. a legacy tuple cache, which cannot carry
+                    # the state) or the sequence has not pruned yet. Once per
+                    # instance; a DIVE_config=None baseline never warns because
+                    # it cannot prune and the cache length is the right axis.
                     self._dive_position_state_warned = True
                     logger.warning(
                         "DIVE: past_key_values is non-empty (%d tokens) but no "
-                        "original position was recorded by a pruning forward; "
-                        "falling back to the cache length for position_ids, "
-                        "which may re-use pruned RoPE positions. Pass a new "
-                        "Cache object (or keep using this model instance) to "
-                        "keep the original position axis.",
+                        "original position was recorded for it; falling back to "
+                        "the cache length for position_ids. That is correct for "
+                        "an unpruned cache, but a cache from a pruned sequence "
+                        "(e.g. a legacy cache reused by another instance) would "
+                        "re-use pruned RoPE positions. Pass the Cache object "
+                        "back, or keep using the instance that pruned.",
                         past_key_values_length,
                     )
             position_end = start + seq_length
@@ -1306,7 +1325,6 @@ class DIVE(LlamaModel):
                             img_start, img_len, seq_length, retained_idx, device
                         )
                         if use_cache and past_key_values is not None:
-                            self._dive_pruned_once = True
                             if uniform_kv_cache:
                                 # Layers < K already cached the unpruned current
                                 # forward; align them with the pruned sequence.
@@ -1351,6 +1369,10 @@ class DIVE(LlamaModel):
                                     : past_key_values_length + new_length,
                                 ]
                             elif past_key_values_length == 0:
+                                # 2-D mask (flash-attention with padding, or a
+                                # caller-supplied 2-D mask). Not reachable via
+                                # the tested sdpa/eager paths because
+                                # _ASSUME_NO_PADDING drops 2-D masks first.
                                 attention_mask = attention_mask[:, :new_length]
                             else:
                                 raise ValueError(

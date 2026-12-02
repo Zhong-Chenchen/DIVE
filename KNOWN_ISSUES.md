@@ -52,9 +52,15 @@ A: uniform KV-cache lengths plus original-position continuity).
   when one is passed back. Later forwards with a non-empty cache and caller
   `position_ids=None` start there and advance; the state resets at the start of
   every fresh sequence (including the non-pruning `DIVE_config = None` baseline
-  path); explicitly supplied `position_ids` are never overridden, but they do
-  update the hand-off. Legacy tuple caches (the default return value) cannot
-  carry the state, so they rely on the model instance.
+  path). Caller-supplied `position_ids` are not replaced by the hand-off (they
+  only update it), but the pruning layer always re-indexes `position_ids` to the
+  kept original positions, including when they were supplied. A cache that has
+  no recorded hand-off (a legacy tuple reused by another instance, or an
+  incremental prefill before the pruning forward) falls back to the cache length
+  and logs one warning per instance when `DIVE_config` is set; a
+  `DIVE_config = None` baseline never warns because it cannot prune. Legacy
+  tuple caches (the default return value) cannot carry the state, so they rely
+  on the model instance.
 * Chunked forwards: a forward with a non-empty cache prunes correctly when the
   image span lies inside that chunk (chunk-relative
   `image_token_start_index`/`image_token_length`); `position_ids` are offset by
@@ -75,8 +81,8 @@ A: uniform KV-cache lengths plus original-position continuity).
 Test evidence (CPU only, no weights, `torch==2.1.2`, `transformers==4.37.2`):
 
 ```
-python -m pytest tests/parity/test_dive_kv_cache.py -> 30 passed
-python -m pytest tests/parity                     -> 109 passed
+python -m pytest tests/parity/test_dive_kv_cache.py -> 32 passed
+python -m pytest tests/parity                     -> 111 passed
 generate smoke test                               -> 100 in-process + 50 pytest runs, 0 failures
 ```
 

@@ -405,6 +405,69 @@ def test_no_position_warning_for_plain_cached_decoding(caplog):
     ]
 
 
+def test_no_position_warning_for_baseline_after_pruned_generation(caplog):
+    """A reused instance must not warn after switching to a baseline config.
+
+    The warning used to be gated on a sticky ``_dive_pruned_once`` flag, so this
+    sequence - pruned generation, then ``DIVE_config = None``, then a fresh
+    baseline prefill (which resets the hand-off) and a cached decode - logged a
+    spurious warning even though a non-pruning model always uses the right axis.
+    """
+    model = _build_model(uniform=True)
+    out = _prefill(model)
+    _decode(model, out.past_key_values, steps=1)
+    assert model._dive_next_position_id is not None
+
+    model.config.DIVE_config = None
+    with caplog.at_level(logging.WARNING, logger=DIVE_LOGGER):
+        baseline = _prefill(model, length=5)
+        assert model._dive_next_position_id is None  # reset on the new sequence
+        _decode(model, baseline.past_key_values, steps=1)
+    assert not [
+        record
+        for record in caplog.records
+        if "no original position was recorded" in record.getMessage()
+    ], "a DIVE_config=None baseline cannot prune and must never warn"
+
+
+def test_legacy_cache_without_recorded_position_warns(caplog):
+    """A legacy cache handed to another instance cannot carry the hand-off.
+
+    Legacy tuple caches are what ``forward`` returns by default, so reusing one
+    across instances loses the position state; that fallback is documented and
+    must still be surfaced (once per instance) instead of silently restarting
+    the RoPE axis at the pruned cache length.
+    """
+    source = _build_model(uniform=True)
+    out = _prefill(source)
+    legacy_cache = out.past_key_values
+    assert isinstance(legacy_cache, tuple)
+
+    target = _build_model(uniform=True)
+    target.load_state_dict(source.state_dict())
+    assert target._dive_next_position_id is None
+
+    with caplog.at_level(logging.WARNING, logger=DIVE_LOGGER):
+        _decode(target, legacy_cache, steps=1)
+        warnings = [
+            record
+            for record in caplog.records
+            if "no original position was recorded" in record.getMessage()
+        ]
+        assert len(warnings) == 1, "the fallback must warn once"
+        assert "119" in warnings[0].getMessage(), (
+            "the warning must name the cache length it falls back to"
+        )
+        # Once per instance: a second fallback step must not repeat the warning.
+        caplog.clear()
+        _decode(target, legacy_cache, steps=1)
+    assert not [
+        record
+        for record in caplog.records
+        if "no original position was recorded" in record.getMessage()
+    ]
+
+
 def test_uniform_kv_cache_false_ignores_recorded_position_state():
     """The opt-out keeps the historical cache-length positions, not the store."""
     model = _build_model(uniform=False)
@@ -506,6 +569,21 @@ def test_chunked_prefill_prunes_and_continues_positions():
             )
         # Layer 0 sees the absolute positions of the chunk.
         assert records[0].tolist() == [list(range(IMG_START, FULL_LEN))]
+        # The pruning layer must re-index the kept chunk-local indices onto the
+        # original axis: position_ids = keep_indices + past. Without the
+        # ``+ past_key_values_length`` offset the suffix would start at IMG_LEN
+        # (576) instead of IMG_START + IMG_LEN (611) and the kept visual tokens
+        # would collide with the cached prefix positions.
+        pruned_positions = records[1]
+        assert pruned_positions.shape == (1, PRUNED_LEN - IMG_START)
+        assert pruned_positions[0, -TEXT_SUFFIX:].tolist() == list(
+            range(IMG_START + IMG_LEN, FULL_LEN)
+        )
+        assert int(pruned_positions[0, -TEXT_SUFFIX].item()) == IMG_START + IMG_LEN
+        assert int(pruned_positions.min().item()) >= IMG_START
+        assert int(pruned_positions.max().item()) == FULL_LEN - 1
+        # The same kept indices are chunk-local 0..(IMG_LEN + TEXT_SUFFIX - 1).
+        assert int(pruned_positions[0, -TEXT_SUFFIX].item() - IMG_START) == IMG_LEN
     # 35 cached prefix tokens + 64 kept visual tokens + 20 suffix tokens.
     assert _cache_lengths(out.past_key_values) == [PRUNED_LEN] * 3
     assert model._dive_next_position_id == NEXT_POSITION
