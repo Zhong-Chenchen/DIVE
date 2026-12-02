@@ -30,7 +30,7 @@ python -m compileall llava scripts
 python -m pytest tests/parity
 bash tests/shell/test_eval_scripts.sh
 python scripts/environment_report.py
- git diff --check
+git diff --check
 ```
 
 The parity suite is CPU-only. It uses tiny synthetic inputs and retained-index
