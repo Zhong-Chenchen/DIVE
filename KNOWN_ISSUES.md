@@ -67,6 +67,16 @@ A: uniform KV-cache lengths plus original-position continuity).
   the past length and the 4-D mask is trimmed to the pruned rows/columns. A chunk
   that splits the image span itself is still unsupported (the selector indexes
   the span inside the current chunk).
+* Pruning precondition: the pruning layer only runs when the whole visual span is
+  part of the current forward (`image_token_start_index + image_token_length <=
+  seq_length`). Decode steps and text-only forwards can have `seq_length > 1`
+  without holding the visual tokens and no longer enter the selector.
+* `generate` contract: because the pruned cache is shorter than the token
+  history, callers that slice `input_ids` by the cached length must use the
+  original processed-token count. `LlavaLlamaForCausalLM`'s
+  `prepare_inputs_for_generation` now uses `_dive_next_position_id` for this; the
+  `_DROP_GENERATION_ATTENTION_MASK` fast path assumes cache length == history
+  length and must stay off with `uniform_kv_cache`.
 * Config switch: `DIVE_config["uniform_kv_cache"]`, default `True`. An explicit
   `False` (or `0`/`0.0`) restores the historical mixed cache *and* the old
   cache-length-based positions for parity/debug runs; unset/`None` keeps the fix;
@@ -81,8 +91,8 @@ A: uniform KV-cache lengths plus original-position continuity).
 Test evidence (CPU only, no weights, `torch==2.1.2`, `transformers==4.37.2`):
 
 ```
-python -m pytest tests/parity/test_dive_kv_cache.py -> 32 passed
-python -m pytest tests/parity                     -> 111 passed
+python -m pytest tests/parity/test_dive_kv_cache.py -> 37 passed
+python -m pytest tests/parity                     -> 116 passed
 generate smoke test                               -> 100 in-process + 50 pytest runs, 0 failures
 ```
 
@@ -91,13 +101,44 @@ The new file asserts the uniform lengths, the pruned maximum, the
 prefill logits, the 4-D-mask `ValueError` regression, position continuity/reset
 (including a non-pruning follow-up sequence), explicit-position sync, the
 cache-carried hand-off, chunked prefill with `past > 0`, skipped-layer warnings,
-legacy-cache slicing, and the `generate` smoke test.
+legacy-cache slicing, the `generate` smoke test, and the real
+`LlavaLlamaForCausalLM.generate`/`prepare_inputs_for_generation` path (selector
+runs on prefill only, decode forwards carry one token, uniform cache grows
+119 -> 120 -> 121 on the original position axis).
 `tests/parity/test_dive_parity.py::test_forward_prunes_single_crop_span` was
 updated deliberately to assert the uniform lengths it used to pin as mixed.
 
-Not covered here: GPU/real-weight validation and benchmark before/after numbers
-for the deliberate decode-numerics change; and the alternative implementation
-that recomputes RoPE on cached keys instead of continuing original positions.
+### GPU validation (LLaVA-1.5-7B, real weights, GPU 0, `ce944f7`+)
+
+The first GPU run of this fix (`dcd3bc6`) failed in the real `generate` path:
+with `uniform_kv_cache=True` the pruned cache is shorter than the token history,
+`prepare_inputs_for_generation` sliced the resent ids by the *cached* length, and
+the first decode forward arrived with 2 tokens. `DIVE.forward` re-entered the
+selector with `last_layer_state` `(1, 2, 4096)` and raised
+`RuntimeError: The shape of the mask [576] ... indexed tensor [0]`. Fixed by the
+pruning precondition plus the `prepare_inputs_for_generation` hand-off above;
+`uniform_kv_cache=False` never showed the failure because its layer-0 cache
+length still equals the token history.
+
+Re-validated on 209 with `torch` CUDA build, `transformers==4.37.2`,
+`/home/zhongchen/orca/workspaces/DIVE/pr5-gpu-validation`:
+
+```
+K=2, image span 576 @ 35, budget 64, prompt 624 tokens, 8 new tokens
+uniform_kv_cache=False  prefill cache [624, 624, 112, ...]  decode [625, 625, 113, ...]
+uniform_kv_cache=True   prefill cache [112, 112, 112, ...]  decode [113, 113, 113, ...]
+prefill logits            torch.equal            -> True (max abs diff 0.0)
+selector calls            prefill only           -> 1 per mode
+first decode seq_length                          -> 1 in every decode step
+first decode positions                           -> 624 (original axis)
+generated text (greedy, 8 tokens)                -> "The image is a close-up of" in both modes
+```
+
+Not covered here: benchmark before/after numbers for the deliberate
+decode-numerics change (decode logits move because layers `< K` no longer see
+the pruned visual tokens; the tiny GPU smoke happened to produce the same greedy
+sequence in both modes), and the alternative implementation that recomputes RoPE
+on cached keys instead of continuing original positions.
 Long-context ceiling: positions follow the unpruned axis, so a prompt pruned from
 ~2k to ~200 tokens starts decoding at ~2048 and reaches
 `max_position_embeddings` (4096 for LLaVA-1.5) after ~2k generated tokens instead

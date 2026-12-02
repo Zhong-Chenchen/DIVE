@@ -130,6 +130,22 @@ the past length, only the current-forward cache entries are sliced, and the
 image span itself is still unsupported: the selector indexes the span inside the
 current chunk.
 
+Pruning precondition: the pruning layer only runs when the whole visual span is
+part of the current forward
+(``image_token_start_index + image_token_length <= seq_length``). Decode steps
+and text-only forwards can have ``seq_length > 1`` without holding the visual
+tokens; they must not enter the selector (a real LLaVA-1.5 ``generate`` run hit
+this before the check existed).
+
+``generate`` contract: the pruned cache is shorter than the token history, so
+callers that slice ``input_ids`` by the cached length must use the number of
+*original* processed tokens instead. ``LlavaLlamaForCausalLM``'s
+``prepare_inputs_for_generation`` does this with ``_dive_next_position_id``;
+without that (or without an attention mask that covers the original sequence,
+and with a legacy cache) generation can resend already-cached ids. The
+``_DROP_GENERATION_ATTENTION_MASK`` fast path assumes cache length == history
+length and must stay off when ``uniform_kv_cache`` is enabled.
+
 Long-context note: positions follow the *unpruned* axis, so a prompt pruned from
 ~2k tokens to ~200 starts decoding at position ~2048 instead of ~200. RoPE
 tables are sized for ``max_position_embeddings`` (4096 for LLaVA-1.5), so

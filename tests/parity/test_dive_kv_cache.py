@@ -20,8 +20,12 @@ reproduces the numbers from the issue exactly:
 ``uniform_kv_cache=False`` restores the historical mixed cache and the old
 cache-length-based positions so old numbers stay reproducible for debugging.
 Prefill logits must be byte-identical either way; decode logits are allowed to
-change because layers ``< K`` no longer see the tokens that were pruned. No GPU,
-weights or datasets are needed.
+change because layers ``< K`` no longer see the tokens that were pruned. The
+``generate`` integration tests drive the real
+``LlavaLlamaForCausalLM.generate``/``prepare_inputs_for_generation`` path on tiny
+weights, because a real-weight GPU run showed the harness resending cached ids
+when the pruned cache is shorter than the token history. No GPU, weights or
+datasets are needed.
 """
 
 import contextlib
