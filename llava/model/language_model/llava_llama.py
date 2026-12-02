@@ -27,6 +27,7 @@ import warnings
 from transformers import AutoConfig, AutoModelForCausalLM
 from .configuration_llama import LlamaConfig
 
+from transformers.cache_utils import Cache
 from transformers.modeling_outputs import CausalLMOutputWithPast
 from transformers.generation.utils import GenerateOutput
 
@@ -164,6 +165,11 @@ class LlavaLlamaForCausalLM(DiveLlamaForCausalLM, LlavaMetaForCausalLM):
             and bool(getattr(self.model, "_DROP_GENERATION_ATTENTION_MASK", False))
         )
         if fast_cached_no_mask:
+            # NOTE: this path assumes the cached length is the number of processed
+            # tokens. That holds for the mixed cache (uniform_kv_cache=False) but
+            # not for a pruned uniform cache; keep _DROP_GENERATION_ATTENTION_MASK
+            # off when uniform_kv_cache is enabled (the default path below handles
+            # the pruned cache via the model's position hand-off).
             if hasattr(past_key_values, "seen_tokens"):
                 past_length = past_key_values.seen_tokens
             else:
@@ -189,6 +195,30 @@ class LlavaLlamaForCausalLM(DiveLlamaForCausalLM, LlavaMetaForCausalLM):
                 "attention_mask": None,
             }
         else:
+            # DIVE's uniform KV cache stores fewer keys than the tokens that were
+            # processed (pruning drops the visual span), while `generate` still
+            # carries the full original token history in `input_ids` and
+            # `attention_mask`. The cached length therefore under-counts the
+            # processed tokens, and the slicing above (in the parent) would keep
+            # already-processed ids (a 2-token "decode" that re-enters the
+            # selector). The original-position hand-off is the processed-token
+            # count, so use it to drop those ids; the parent then re-slices with
+            # the cached length, which is harmless once only the unprocessed
+            # tail is left.
+            dive_past_length = getattr(self.model, "_dive_next_position_id", None)
+            if (
+                past_key_values is not None
+                and attention_mask is not None
+                and dive_past_length is not None
+            ):
+                if isinstance(past_key_values, Cache):
+                    cache_length = past_key_values.get_seq_length()
+                else:
+                    cache_length = past_key_values[0][0].shape[2]
+                if int(dive_past_length) > int(cache_length):
+                    unprocessed = attention_mask.shape[1] - int(dive_past_length)
+                    if 0 < unprocessed < input_ids.shape[1]:
+                        input_ids = input_ids[:, -unprocessed:]
             inputs = super().prepare_inputs_for_generation(
                 input_ids, past_key_values=past_key_values, inputs_embeds=inputs_embeds, **kwargs
             )

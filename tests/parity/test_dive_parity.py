@@ -418,11 +418,11 @@ def test_forward_prunes_single_crop_span(img_len, budget):
     expected_len = img_start + budget + text_suffix
     assert out.last_hidden_state.shape[:2] == (1, expected_len)
     assert out.last_hidden_state.shape[2] == inputs_embeds.shape[2]
-    # The pruning layer and everything after it cache the pruned sequence;
-    # earlier layers keep the full prefill length (historical DIVE behavior,
-    # tracked as a correctness issue - see KNOWN_ISSUES in the module docstring).
+    # Issue #4 option A: every layer now caches the pruned sequence. The
+    # historical mixed lengths [631, 119, ...] are only reachable with
+    # uniform_kv_cache=False; tests/parity/test_dive_kv_cache.py covers both.
     assert out.past_key_values[-1][0].shape[2] == expected_len
-    assert out.past_key_values[0][0].shape[2] == inputs_embeds.shape[1]
+    assert [cache[0].shape[2] for cache in out.past_key_values] == [expected_len] * 2
 
 
 def test_forward_cropwise_multicrop_span():

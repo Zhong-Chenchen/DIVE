@@ -56,16 +56,109 @@ Optional config keys (``DIVE_config``) in addition to the historical set
     the whole image span (no per-crop budget split). ``None`` (an unset value
     coming from a YAML/JSON template) keeps the paper path, so the branch cannot
     be disabled by accident.
+``uniform_kv_cache`` (default ``True``)
+    Slice the KV cache of the layers before ``K`` down to the kept positions at
+    the pruning point, so every layer caches the pruned length. Only an explicit
+    ``False`` (or ``0``/``0.0``) restores the historical mixed-length cache
+    (layers ``< K`` keep the full unpruned prefill) for parity/debug runs;
+    ``None``/unset keeps the fix, and any other non-boolean value keeps the fix
+    with a warning (``"false"`` from a YAML/JSON template is *not* honoured as
+    ``False`` - write a real boolean or ``0``).
 
-Known issues
-------------
-KV cache length across the pruning layer: layers before ``K`` cache the
-unpruned key/value length while layers ``>= K`` cache the pruned length (a 3-layer
-probe gives ``[631, 119, 119]`` after prefill and ``[632, 120, 120]`` after one
-decode step). This is pre-existing historical behaviour and is preserved here on
-purpose so the paper numbers stay comparable; it is tracked as a correctness
-issue (Zhong-Chenchen/DIVE#4) rather than fixed in this model-parity change. See
-``KNOWN_ISSUES.md`` in the repository root for the reproduction.
+KV cache and position continuity across the pruning layer
+---------------------------------------------------------
+Pruning at layer ``K`` happens mid-forward, after layers ``< K`` already wrote
+``seq_length`` key/value pairs. The historical behaviour cached ``[631, 119,
+119]`` after prefill and ``[632, 120, 120]`` after one decode step (3-layer
+probe, ``K=1``): layer 0 held the unpruned span, later layers the pruned one.
+The consequences are the real symptom of issue #4:
+
+* layers ``< K`` attend over the uncompressed visual span for the whole
+  generation, so the memory win of pruning only applies to layers ``>= K``;
+* a decode step that builds a 4-D causal mask (``output_attentions=True``, eager
+  attention, or any caller-supplied 4-D mask) raises ``ValueError: Attention
+  mask should be of size (1, 1, 1, 120), but is torch.Size([1, 1, 1, 632])``:
+  no mask length fits both the 632-key and the 120-key layers. 2-D masks hid
+  this because ``_ASSUME_NO_PADDING`` drops them when no attention output is
+  requested;
+* ``position_ids`` were *not* wrong on the historical code: ``get_usable_length``
+  reads layer 0's cache, so decode already continued at ``631, 632, ...`` on the
+  original axis. The hand-off described below exists because option A shrinks
+  layer 0's cache, after which a naive decode would restart at the pruned length
+  (``119``) while every cached key still carries its original RoPE position.
+
+Option A (``uniform_kv_cache=True``, default):
+
+1. uniform cache lengths: at the pruning point the cached key/value of layers
+   ``< K`` are sliced by ``keep_indices``. With a non-empty incoming cache only
+   the current-forward portion (offset by the past length) is sliced, so
+   previously cached tokens are untouched. The probe caches ``[119, 119, 119]``
+   after prefill and ``[120, 120, 120]`` after one decode step, i.e. the memory
+   win applies to every layer and one 4-D mask fits all layers.
+2. position hand-off: pruning stores one past the last *original* position of
+   the current forward (``past_key_values_length + seq_length`` for
+   auto-generated positions, ``position_ids.max() + 1`` for caller-supplied
+   ones) as ``_dive_next_position_id``, on the instance and, when the cache is a
+   ``Cache`` object, on the cache itself. A later forward with a non-empty cache
+   and no caller ``position_ids`` continues from it and advances; the state
+   resets whenever a fresh sequence starts (``past_key_values is None`` / past
+   length ``0``). Caller-supplied ``position_ids`` are never replaced by this
+   hand-off - they only update it - but note that the pruning layer always
+   re-indexes ``position_ids`` to the kept original positions (that is how the
+   pruned tokens are skipped), including when the caller supplied them.
+
+If a cache arrives without a recorded hand-off (a legacy tuple reused by
+another instance, or an incremental prefill that has not reached the pruning
+forward yet), positions fall back to the cache length and a single warning per
+instance is logged when ``DIVE_config`` is set; a ``DIVE_config=None`` baseline
+never warns because it cannot prune and the cache length is already the right
+axis.
+
+The position state lives on the ``Cache`` when one is passed back (so a prefix
+cache reused by another instance stays correct), and on the model instance
+otherwise. Legacy tuple caches - which is what this module returns by default -
+cannot carry the attribute, so a legacy cache handed to a *different* instance
+falls back to cache-length positions; two interleaved generations on one
+instance would also share the state (batch size is 1, so this cannot happen
+through a single forward today).
+
+Chunked forwards: when the image span is fully inside one forward (the caller
+keeps ``image_token_start_index``/``image_token_length`` chunk-relative), a
+forward with a non-empty cache prunes correctly - ``position_ids`` are offset by
+the past length, only the current-forward cache entries are sliced, and the
+4-D mask is trimmed to the pruned rows/columns. A prefill chunk that splits the
+image span itself is still unsupported: the selector indexes the span inside the
+current chunk.
+
+Pruning precondition: the pruning layer only runs when the whole visual span is
+part of the current forward
+(``image_token_start_index + image_token_length <= seq_length``). Decode steps
+and text-only forwards can have ``seq_length > 1`` without holding the visual
+tokens; they must not enter the selector (a real LLaVA-1.5 ``generate`` run hit
+this before the check existed).
+
+``generate`` contract: the pruned cache is shorter than the token history, so
+callers that slice ``input_ids`` by the cached length must use the number of
+*original* processed tokens instead. ``LlavaLlamaForCausalLM``'s
+``prepare_inputs_for_generation`` does this with ``_dive_next_position_id``;
+without that (or without an attention mask that covers the original sequence,
+and with a legacy cache) generation can resend already-cached ids. The
+``_DROP_GENERATION_ATTENTION_MASK`` fast path assumes cache length == history
+length and must stay off when ``uniform_kv_cache`` is enabled.
+
+Long-context note: positions follow the *unpruned* axis, so a prompt pruned from
+~2k tokens to ~200 starts decoding at position ~2048 instead of ~200. RoPE
+tables are sized for ``max_position_embeddings`` (4096 for LLaVA-1.5), so
+``max_position_embeddings - original_prompt_length`` tokens remain available for
+generation instead of ``max_position_embeddings - pruned_length``.
+
+Other limitations: batch size must be 1 (already asserted by the model);
+``DynamicCache`` is sliced in place and legacy tuple caches are rebuilt
+defensively (unreachable through ``forward``, which converts legacy caches
+first - kept for API safety). The 2-D attention-mask branch of the pruning
+mask trim is not exercised by the CPU tests: ``_ASSUME_NO_PADDING`` drops 2-D
+masks before pruning for sdpa/eager, and the flash-attention-2 path keeps a 2-D
+mask only with padding, which this model does not support.
 """
 
 import logging
@@ -231,8 +324,162 @@ class DIVE(LlamaModel):
 
     def __init__(self, config: LlamaConfig):
         self.last_attention = None
+        # Original-position hand-off across the pruning layer (issue #4).
+        self._dive_next_position_id = None
+        self._dive_position_state_warned = False
         super().__init__(config)
         self.config = config
+
+    def _uniform_kv_cache_enabled(self) -> bool:
+        """Whether the post-prune cache lengths are made uniform (issue #4 fix).
+
+        ``False``/``0``/``0.0`` disable the fix; unset/``None``/``True``/``1``
+        keep it. Any other value (for example the string ``"false"`` from a
+        YAML/JSON template) keeps the fix and warns, rather than silently
+        changing behaviour through Python truthiness.
+        """
+        dive_config = getattr(self.config, "DIVE_config", None)
+        if not dive_config:
+            return True
+        value = dive_config.get("uniform_kv_cache", True)
+        if value is None or value is True:
+            return True
+        if value is False:
+            return False
+        if isinstance(value, (int, float)) and value in (0, 1):
+            return bool(value)
+        logger.warning(
+            "DIVE: uniform_kv_cache=%r is not a boolean; keeping the fix enabled. "
+            "Use False or 0 to restore the historical mixed cache.",
+            value,
+        )
+        return True
+
+    def _cache_position_state(self, past_key_values):
+        """Next original position recorded by pruning, preferring the cache."""
+        if isinstance(past_key_values, Cache):
+            value = getattr(past_key_values, "_dive_next_position_id", None)
+            if value is not None:
+                return int(value)
+        value = getattr(self, "_dive_next_position_id", None)
+        return None if value is None else int(value)
+
+    def _set_position_state(self, past_key_values, value):
+        """Record the position hand-off on the instance and, if possible, the cache."""
+        self._dive_next_position_id = value
+        if isinstance(past_key_values, Cache):
+            past_key_values._dive_next_position_id = value
+
+    @staticmethod
+    def _slice_cache_tensor(tensor, keep_indices, past_key_values_length):
+        """Keep prior tokens and select ``keep_indices`` from the current chunk."""
+        past = int(past_key_values_length)
+        keep = keep_indices.reshape(-1).to(dtype=torch.long, device=tensor.device)
+        current = keep + past
+        if past == 0:
+            index = current
+        else:
+            index = torch.cat(
+                [torch.arange(past, device=tensor.device, dtype=torch.long), current]
+            )
+        return tensor.index_select(-2, index)
+
+    def _uniformize_past_key_values(
+        self,
+        past_key_values,
+        keep_indices,
+        past_key_values_length,
+        seq_length,
+        prune_layer,
+    ):
+        """Slice the cache of layers before ``K`` to ``keep_indices``.
+
+        Layers ``< prune_layer`` hold ``past_key_values_length + seq_length``
+        entries after their forward; the prior tokens are kept and only the
+        current-forward portion is re-indexed. Returns the cache to use for the
+        remaining layers (the same object for a ``DynamicCache``, a rebuilt tuple
+        for a legacy cache) or ``None`` when nothing needs to change. The legacy
+        tuple branch is unreachable through :meth:`forward` (which converts
+        legacy caches to ``DynamicCache`` first); it is kept for API safety.
+        """
+        if past_key_values is None or keep_indices is None:
+            return None
+        cached_length = int(past_key_values_length) + int(seq_length)
+        skipped = []
+
+        def slice_entry(key, value, layer_idx):
+            if key is None or value is None:
+                return key, value
+            if key.shape[-2] != cached_length:
+                skipped.append((layer_idx, int(key.shape[-2])))
+                return key, value
+            return (
+                self._slice_cache_tensor(key, keep_indices, past_key_values_length),
+                self._slice_cache_tensor(value, keep_indices, past_key_values_length),
+            )
+
+        key_cache = getattr(past_key_values, "key_cache", None)
+        value_cache = getattr(past_key_values, "value_cache", None)
+        if key_cache is not None and value_cache is not None:
+            for layer_idx in range(min(int(prune_layer), len(key_cache))):
+                key_cache[layer_idx], value_cache[layer_idx] = slice_entry(
+                    key_cache[layer_idx], value_cache[layer_idx], layer_idx
+                )
+            if skipped:
+                logger.warning(
+                    "DIVE: uniform_kv_cache could not slice %d cache layer(s) with "
+                    "an unexpected cached length (expected %d): %s. Their cached "
+                    "keys keep the unpruned span.",
+                    len(skipped),
+                    cached_length,
+                    skipped,
+                )
+            if key_cache and hasattr(past_key_values, "seen_tokens"):
+                # Derive from the cache itself: the arithmetic expectation can be
+                # wrong for sliding-window caches and for skipped layers.
+                past_key_values.seen_tokens = int(key_cache[0].shape[-2])
+            return past_key_values
+
+        if isinstance(past_key_values, (tuple, list)):
+            rebuilt = []
+            for layer_idx, entry in enumerate(past_key_values):
+                key, value = entry[0], entry[1]
+                if layer_idx < int(prune_layer):
+                    key, value = slice_entry(key, value, layer_idx)
+                rebuilt.append((key, value))
+            if skipped:
+                logger.warning(
+                    "DIVE: uniform_kv_cache could not slice %d legacy cache "
+                    "layer(s) with an unexpected cached length (expected %d): %s.",
+                    len(skipped),
+                    cached_length,
+                    skipped,
+                )
+            return tuple(rebuilt) if isinstance(past_key_values, tuple) else rebuilt
+
+        raise TypeError(
+            "uniform_kv_cache supports transformers DynamicCache (key_cache/"
+            "value_cache) and legacy tuple caches, got "
+            f"{type(past_key_values).__name__}"
+        )
+
+    def _prune_span_present(self, prev_layer_outputs, img_start, img_len, seq_length):
+        """Whether the whole visual span is part of *this* forward.
+
+        Pruning may only run when the span it indexes exists in the current
+        ``hidden_states``: a decode step (or a chunk that does not cover the
+        image span) can have ``seq_length > 1`` without holding the visual
+        tokens, and the selector would then index missing rows.
+        """
+        if prev_layer_outputs is None:
+            return False
+        if self.config.text_length is not None:
+            img_len = prev_layer_outputs[0].shape[1] - self.config.text_length
+        return (
+            int(img_start) >= 0
+            and int(img_len) > 0
+            and int(img_start) + int(img_len) <= int(seq_length)
+        )
 
     def _profile_mark(self, enabled, device, marks, name):
         if not enabled:
@@ -984,14 +1231,58 @@ class DIVE(LlamaModel):
                 past_key_values = DynamicCache.from_legacy_cache(past_key_values)
             past_key_values_length = past_key_values.get_usable_length(seq_length)
 
-        if position_ids is None:
+        uniform_kv_cache = self._uniform_kv_cache_enabled()
+        supplied_position_ids = position_ids is not None
+        # End of the original-position span this forward covers; the pruning
+        # block below uses it as the hand-off for the next decode step.
+        position_end = None
+        if past_key_values_length == 0:
+            # A fresh sequence (no past) must not inherit positions from an
+            # earlier generation.
+            self._set_position_state(past_key_values, None)
+
+        if not supplied_position_ids:
             device = input_ids.device if input_ids is not None else inputs_embeds.device
+            start = past_key_values_length
+            state = self._cache_position_state(past_key_values)
+            if past_key_values_length and uniform_kv_cache:
+                if state is not None:
+                    start = state
+                    self._set_position_state(past_key_values, start + seq_length)
+                elif (
+                    self.config.DIVE_config is not None
+                    and not self._dive_position_state_warned
+                ):
+                    # No hand-off exists for this cache: it came from another
+                    # instance (e.g. a legacy tuple cache, which cannot carry
+                    # the state) or the sequence has not pruned yet. Once per
+                    # instance; a DIVE_config=None baseline never warns because
+                    # it cannot prune and the cache length is the right axis.
+                    self._dive_position_state_warned = True
+                    logger.warning(
+                        "DIVE: past_key_values is non-empty (%d tokens) but no "
+                        "original position was recorded for it; falling back to "
+                        "the cache length for position_ids. That is correct for "
+                        "an unpruned cache, but a cache from a pruned sequence "
+                        "(e.g. a legacy cache reused by another instance) would "
+                        "re-use pruned RoPE positions. Pass the Cache object "
+                        "back, or keep using the instance that pruned.",
+                        past_key_values_length,
+                    )
+            position_end = start + seq_length
             position_ids = torch.arange(
-                past_key_values_length,
-                seq_length + past_key_values_length,
+                start,
+                position_end,
                 dtype=torch.long,
                 device=device,
             ).unsqueeze(0)
+        elif past_key_values_length and uniform_kv_cache:
+            # Caller-supplied positions are authoritative, but keep the stored
+            # hand-off in sync so a later auto-position forward stays continuous.
+            if self._cache_position_state(past_key_values) is not None:
+                self._set_position_state(
+                    past_key_values, int(position_ids.max().item()) + 1
+                )
 
         if inputs_embeds is None:
             inputs_embeds = self.embed_tokens(input_ids)
@@ -1056,6 +1347,9 @@ class DIVE(LlamaModel):
                         prev_layer_outputs is not None
                         and decoder_layer.self_attn.layer_idx == prune_layer
                         and seq_length > 1
+                        and self._prune_span_present(
+                            prev_layer_outputs, img_start, img_len, seq_length
+                        )
                     ):
                         device = hidden_states.device
                         last_layer_state = self.norm(prev_layer_outputs[0]).to(device)
@@ -1067,6 +1361,30 @@ class DIVE(LlamaModel):
                         keep_indices = self._build_keep_indices(
                             img_start, img_len, seq_length, retained_idx, device
                         )
+                        if use_cache and past_key_values is not None:
+                            if uniform_kv_cache:
+                                # Layers < K already cached the unpruned current
+                                # forward; align them with the pruned sequence.
+                                updated_cache = self._uniformize_past_key_values(
+                                    past_key_values,
+                                    keep_indices,
+                                    past_key_values_length,
+                                    seq_length,
+                                    prune_layer,
+                                )
+                                if updated_cache is not None:
+                                    past_key_values = updated_cache
+                                # One past the last original position of this
+                                # forward (chunk-aware); avoids a CPU sync when
+                                # the positions were generated here.
+                                next_position = (
+                                    position_end
+                                    if position_end is not None
+                                    else int(position_ids.max().item()) + 1
+                                )
+                                self._set_position_state(
+                                    past_key_values, next_position
+                                )
                         hidden_states = self._merge_dropped_tokens(
                             hidden_states,
                             keep_indices,
@@ -1076,10 +1394,34 @@ class DIVE(LlamaModel):
                             last_layer_state,
                         )
                         if attention_mask is not None:
-                            attention_mask = attention_mask[
-                                :, :, : hidden_states.shape[1], : hidden_states.shape[1]
-                            ]
-                        position_ids = keep_indices.unsqueeze(0)
+                            new_length = hidden_states.shape[1]
+                            if attention_mask.dim() == 4:
+                                # Keep the cached-prefix columns; trim the rows
+                                # and the current-forward columns to the kept
+                                # tokens.
+                                attention_mask = attention_mask[
+                                    :,
+                                    :,
+                                    :new_length,
+                                    : past_key_values_length + new_length,
+                                ]
+                            elif past_key_values_length == 0:
+                                # 2-D mask (flash-attention with padding, or a
+                                # caller-supplied 2-D mask). Not reachable via
+                                # the tested sdpa/eager paths because
+                                # _ASSUME_NO_PADDING drops 2-D masks first.
+                                attention_mask = attention_mask[:, :new_length]
+                            else:
+                                raise ValueError(
+                                    "DIVE pruning with a non-empty cache requires "
+                                    "a 4-D attention mask, got a "
+                                    f"{attention_mask.dim()}-D mask; pass an "
+                                    "attention mask that matches the pruned "
+                                    "cache (or None when no padding is used)."
+                                )
+                        position_ids = (
+                            keep_indices + past_key_values_length
+                        ).unsqueeze(0)
                 layer_outputs = decoder_layer(
                     hidden_states,
                     attention_mask=attention_mask,
