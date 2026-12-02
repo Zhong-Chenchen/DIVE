@@ -19,6 +19,7 @@ venv/
 *.json
 *.jsonl
 !scripts/**/*.json
+!tests/parity/fixtures/dive_historical_fixtures.json
 
 # Data
 !**/alpaca-data-conversation.json
