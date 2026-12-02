@@ -2,24 +2,30 @@
 
 GitHub issue #4: after pruning at layer ``K`` the cache used to be mixed - layers
 ``< K`` held the full unpruned prefill while layers ``>= K`` held the pruned
-sequence - and decode positions restarted from the *pruned* length although the
-cached keys carry original RoPE positions. The fix (option A) slices the cache of
-layers ``< K`` by ``keep_indices`` (``uniform_kv_cache=True``, the default) and
-continues decode positions from ``max(keep_indices) + 1``.
+sequence. Layers ``< K`` therefore attended over the uncompressed visual span for
+the whole generation, the memory win of pruning only applied to layers ``>= K``,
+and a decode step that builds a 4-D causal mask (``output_attentions=True``,
+eager attention, any caller-supplied 4-D mask) raised
+``ValueError: Attention mask should be of size (1, 1, 1, 120), but is
+torch.Size([1, 1, 1, 632])`` because no mask length fits both cache sizes.
 
-The tiny 3-layer probe reproduces the numbers from the issue exactly:
+The fix (option A, ``uniform_kv_cache=True`` by default) slices the cache of
+layers ``< K`` by ``keep_indices`` and records the next *original* position so
+decode keeps the RoPE axis the cached keys already use. The tiny 3-layer probe
+reproduces the numbers from the issue exactly:
 
 * prefill: ``[631, 119, 119]`` before, ``[119, 119, 119]`` after
 * one decode step: ``[632, 120, 120]`` before, ``[120, 120, 120]`` after
 
 ``uniform_kv_cache=False`` restores the historical mixed cache and the old
-position scheme (positions keyed off the cache length) so old numbers remain
-reproducible for debugging. Prefill logits must be byte-identical either way;
-decode logits are allowed to change because positions now stay on the original
-axis. No GPU, weights or datasets are needed.
+cache-length-based positions so old numbers stay reproducible for debugging.
+Prefill logits must be byte-identical either way; decode logits are allowed to
+change because layers ``< K`` no longer see the tokens that were pruned. No GPU,
+weights or datasets are needed.
 """
 
 import contextlib
+import logging
 
 import pytest
 
@@ -39,12 +45,23 @@ TEXT_SUFFIX = 20
 BUDGET = 64
 FULL_LEN = IMG_START + IMG_LEN + TEXT_SUFFIX  # 631, the unpruned prefill
 PRUNED_LEN = IMG_START + BUDGET + TEXT_SUFFIX  # 119, the pruned sequence
-# The trailing text-suffix tokens keep their original positions, so the last
-# kept index is FULL_LEN - 1 and the next original position is FULL_LEN.
+# One past the last original position of the prefill (the text suffix keeps its
+# original positions, so the last input position is FULL_LEN - 1).
 NEXT_POSITION = FULL_LEN
+DIVE_LOGGER = "llava.model.language_model.dive.dive"
 
 
-def _build_model(uniform=True, num_layers=3, use_cache=True):
+def _build_model(
+    uniform=True,
+    num_layers=3,
+    use_cache=True,
+    seed=0,
+    img_start=IMG_START,
+    text_length=IMG_START + TEXT_SUFFIX,
+    prune_layer=1,
+):
+    """Seeded tiny model: the weights must not change between runs (issue B1)."""
+    torch.manual_seed(seed)
     config = LlamaConfig(
         vocab_size=64,
         hidden_size=16,
@@ -56,8 +73,8 @@ def _build_model(uniform=True, num_layers=3, use_cache=True):
     )
     config.use_cache = use_cache
     config.DIVE_config = {
-        "K": 1,
-        "image_token_start_index": IMG_START,
+        "K": prune_layer,
+        "image_token_start_index": img_start,
         "image_token_length": IMG_LEN,
         "max_num_trunction": BUDGET,
         "reduction_ratio": common.DEFAULT_RATIO,
@@ -65,35 +82,36 @@ def _build_model(uniform=True, num_layers=3, use_cache=True):
         "pivot_text_token": 4,
         "uniform_kv_cache": uniform,
     }
-    config.text_length = IMG_START + TEXT_SUFFIX
+    config.text_length = text_length
     return DIVE(config).eval()
 
 
-def _prefill_embeds():
-    return common.make_tiny_model_state(FULL_LEN, 16)
+def _prefill_embeds(length=FULL_LEN):
+    return common.make_tiny_model_state(length, 16)
 
 
 def _cache_lengths(past_key_values):
     return [cache[0].shape[2] for cache in past_key_values]
 
 
-def _decode(model, past_key_values, steps=1):
+def _decode(model, past_key_values, steps=1, **kwargs):
     outputs = []
     with torch.no_grad():
-        for index in range(steps):
+        for _ in range(steps):
             out = model(
                 inputs_embeds=torch.zeros(1, 1, 16),
                 past_key_values=past_key_values,
                 use_cache=True,
+                **kwargs,
             )
             past_key_values = out.past_key_values
             outputs.append(out)
     return past_key_values, outputs
 
 
-def _prefill(model):
+def _prefill(model, length=FULL_LEN, **kwargs):
     with torch.no_grad():
-        return model(inputs_embeds=_prefill_embeds(), use_cache=True)
+        return model(inputs_embeds=_prefill_embeds(length), use_cache=True, **kwargs)
 
 
 @contextlib.contextmanager
@@ -167,20 +185,23 @@ def test_uniform_kv_cache_none_keeps_the_fix():
     assert _cache_lengths(out.past_key_values) == [PRUNED_LEN] * 3
 
 
-def test_uniform_kv_cache_false_keeps_original_position_scheme():
-    """The opt-out restores positions keyed off the (mixed) cache length."""
-    model = _build_model(uniform=False)
+@pytest.mark.parametrize("value,disabled", [(False, True), (0, True), (0.0, True), (1, False)])
+def test_uniform_kv_cache_switch_truthiness(value, disabled):
+    model = _build_model(uniform=value)
     out = _prefill(model)
-    assert model._dive_next_position_id is None
+    if disabled:
+        assert _cache_lengths(out.past_key_values) == [FULL_LEN, PRUNED_LEN, PRUNED_LEN]
+    else:
+        assert _cache_lengths(out.past_key_values) == [PRUNED_LEN] * 3
 
-    with _capture_positions(model) as records:
-        with torch.no_grad():
-            model(
-                inputs_embeds=torch.zeros(1, 1, 16),
-                past_key_values=out.past_key_values,
-                use_cache=True,
-            )
-    assert int(records[0].item()) == FULL_LEN
+
+def test_uniform_kv_cache_non_bool_keeps_fix_and_warns(caplog):
+    """A JSON/YAML string ``"false"`` must not disable the fix by truthiness."""
+    with caplog.at_level(logging.WARNING, logger=DIVE_LOGGER):
+        model = _build_model(uniform="false")
+        out = _prefill(model)
+    assert _cache_lengths(out.past_key_values) == [PRUNED_LEN] * 3
+    assert [r for r in caplog.records if "uniform_kv_cache" in r.getMessage()]
 
 
 def test_prefill_logits_unchanged_by_switch():
@@ -210,26 +231,49 @@ def test_decode_runs_under_both_modes():
         assert _cache_lengths(past_key_values)[0] == expected_past + 1
 
 
-def test_generate_smoke_does_not_raise():
-    model = _build_model(uniform=True)
-    wrapped = _TinyDiveForCausalLM(model)
-    input_ids = torch.randint(3, 60, (1, FULL_LEN))
-    attention_mask = torch.ones_like(input_ids)
+def test_prune_layer_above_one_only_slices_earlier_layers():
+    """End-to-end version of the layer-range check (K=2, four layers)."""
+    model = _build_model(uniform=True, num_layers=4, prune_layer=2)
+    out = _prefill(model)
+    assert _cache_lengths(out.past_key_values) == [PRUNED_LEN] * 4
 
-    generated = wrapped.generate(
-        input_ids,
-        attention_mask=attention_mask,
-        max_new_tokens=3,
-        do_sample=False,
-    )
-    assert generated.shape == (1, FULL_LEN + 3)
-    assert generated.dtype == input_ids.dtype
+    legacy = _build_model(uniform=False, num_layers=4, prune_layer=2)
+    out = _prefill(legacy)
+    assert _cache_lengths(out.past_key_values) == [FULL_LEN, FULL_LEN, PRUNED_LEN, PRUNED_LEN]
+
+
+def test_decode_with_4d_attention_mask_after_pruned_prefill():
+    """Issue #4's user-visible failure: no mask length fits both cache sizes.
+
+    On base ``16473a3`` this raises ``ValueError: Attention mask should be of
+    size (1, 1, 1, 120), but is torch.Size([1, 1, 1, 632])``: layer 0 has 632
+    keys, layer 1 has 120, and the 4-D mask is built from layer 0's length.
+    A 2-D mask never exposed it because ``_ASSUME_NO_PADDING`` drops it unless
+    attention outputs are requested.
+    """
+    model = _build_model(uniform=True)
+    out = _prefill(model)
+    past_length = _cache_lengths(out.past_key_values)[0]
+    # The mask a caller can only build once the cache lengths are consistent.
+    attention_mask = torch.ones(1, past_length + 1, dtype=torch.long)
+
+    with torch.no_grad():
+        decoded = model(
+            inputs_embeds=torch.zeros(1, 1, 16),
+            attention_mask=attention_mask,
+            past_key_values=out.past_key_values,
+            use_cache=True,
+            output_attentions=True,
+        )
+    assert decoded.last_hidden_state.shape == (1, 1, 16)
+    assert decoded.attentions is not None and len(decoded.attentions) == 3
+    assert all(attention.shape == (1, 2, 1, PRUNED_LEN + 1) for attention in decoded.attentions)
 
 
 # --------------------------------------------------------------------------- #
 #  Position continuity                                                        #
 # --------------------------------------------------------------------------- #
-def test_first_decode_uses_max_keep_index_plus_one():
+def test_first_decode_continues_at_last_original_position_plus_one():
     model = _build_model(uniform=True)
     with _capture_positions(model) as records:
         out = _prefill(model)
@@ -280,6 +324,26 @@ def test_explicit_position_ids_are_not_overridden():
     assert records[0].tolist() == [[500]]
 
 
+def test_explicit_position_ids_keep_the_store_in_sync():
+    """Caller positions must update the hand-off, not leave it stale (n3)."""
+    model = _build_model(uniform=True)
+    out = _prefill(model)
+    assert model._dive_next_position_id == NEXT_POSITION
+
+    with torch.no_grad():
+        step = model(
+            inputs_embeds=torch.zeros(1, 1, 16),
+            position_ids=torch.tensor([[500]], dtype=torch.long),
+            past_key_values=out.past_key_values,
+            use_cache=True,
+        )
+    assert model._dive_next_position_id == 501
+
+    with _capture_positions(model) as records:
+        _decode(model, step.past_key_values, steps=1)
+    assert records[0].tolist() == [[501]]
+
+
 def test_position_state_resets_between_sequences():
     model = _build_model(uniform=True)
     out = _prefill(model)
@@ -307,6 +371,77 @@ def test_position_state_is_reset_at_forward_start():
     assert int(records[0][0, 0].item()) == 0
 
 
+def test_position_state_resets_before_non_pruning_sequence():
+    """Deleting the reset must fail here: a baseline follow-up leaks positions."""
+    model = _build_model(uniform=True)
+    out = _prefill(model)
+    _decode(model, out.past_key_values, steps=1)
+    assert model._dive_next_position_id == NEXT_POSITION + 1
+
+    # Eval scripts set ``DIVE_config = None`` for baseline runs; that path never
+    # prunes, so it must not inherit the pruned generation's positions.
+    model.config.DIVE_config = None
+    with _capture_positions(model) as records:
+        fresh = model(inputs_embeds=_prefill_embeds(6), use_cache=True)
+    assert records[0].tolist() == [[0, 1, 2, 3, 4, 5]]
+    assert model._dive_next_position_id is None
+
+    with _capture_positions(model) as records:
+        _decode(model, fresh.past_key_values, steps=1)
+    assert records[0].tolist() == [[6]]
+
+
+def test_no_position_warning_for_plain_cached_decoding(caplog):
+    """Non-DIVE cached decoding is normal; it must not log the pruned warning."""
+    model = _build_model(uniform=True)
+    model.config.DIVE_config = None
+    with caplog.at_level(logging.WARNING, logger=DIVE_LOGGER):
+        out = _prefill(model, length=5)
+        _decode(model, out.past_key_values, steps=1)
+    assert not [
+        record
+        for record in caplog.records
+        if "no original position was recorded" in record.getMessage()
+    ]
+
+
+def test_uniform_kv_cache_false_ignores_recorded_position_state():
+    """The opt-out keeps the historical cache-length positions, not the store."""
+    model = _build_model(uniform=False)
+    out = _prefill(model)
+    assert model._dive_next_position_id is None
+
+    # Even a manually planted hand-off must be ignored in parity mode.
+    model._set_position_state(out.past_key_values, 500)
+    with _capture_positions(model) as records:
+        _decode(model, out.past_key_values, steps=1)
+    assert records[0].tolist() == [[FULL_LEN]]
+
+
+def test_position_state_travels_with_a_dynamic_cache():
+    """A DynamicCache handed to another instance keeps the original axis (m4)."""
+    source = _build_model(uniform=True)
+    source._RETURN_DYNAMIC_CACHE = True
+    out = _prefill(source)
+    cache = out.past_key_values
+    assert isinstance(cache, DynamicCache)
+    assert getattr(cache, "_dive_next_position_id", None) == NEXT_POSITION
+
+    target = _build_model(uniform=True)
+    target.load_state_dict(source.state_dict())
+    target._RETURN_DYNAMIC_CACHE = True
+    assert target._dive_next_position_id is None
+
+    with _capture_positions(target) as records:
+        _decode(target, cache, steps=1)
+    assert records[0].tolist() == [[NEXT_POSITION]], (
+        "the cache-carried position must win over the target instance's empty state"
+    )
+
+
+# --------------------------------------------------------------------------- #
+#  Chunked forwards                                                           #
+# --------------------------------------------------------------------------- #
 def test_chunked_forward_slices_only_the_current_portion():
     """Past tokens must survive; only current-forward entries are re-indexed."""
     model = _build_model(uniform=True)
@@ -331,7 +466,77 @@ def test_chunked_forward_slices_only_the_current_portion():
     assert cache.value_cache[0].squeeze().tolist() == [float(index) for index in expected]
     # Layer 1 is at/after K and is written with the pruned sequence later.
     assert cache.key_cache[1].shape[2] == total
+    # seen_tokens follows layer 0's real length after slicing.
     assert cache.seen_tokens == past + keep.numel()
+
+
+def test_chunked_prefill_prunes_and_continues_positions():
+    """A chunk with the whole image span must prune, not raise (issue m1/M2).
+
+    The first ``IMG_START`` text tokens are fed one at a time (``seq_length == 1``
+    never prunes) so the image span arrives in a second forward with ``past > 0``;
+    that forward needs the chunk-aware 4-D mask slice and chunk-relative
+    ``image_token_start_index``. Base ``16473a3`` raises
+    ``ValueError: Attention mask should be of size (1, 1, 84, 119), but is
+    torch.Size([1, 1, 84, 84])`` here.
+    """
+    model = _build_model(
+        uniform=True, img_start=0, text_length=TEXT_SUFFIX
+    )
+    embeds = _prefill_embeds()
+
+    past_key_values = None
+    with torch.no_grad():
+        for index in range(IMG_START):
+            out = model(
+                inputs_embeds=embeds[:, index : index + 1],
+                past_key_values=past_key_values,
+                use_cache=True,
+            )
+            past_key_values = out.past_key_values
+    assert _cache_lengths(past_key_values) == [IMG_START] * 3
+
+    with _capture_positions(model) as records:
+        with torch.no_grad():
+            out = model(
+                inputs_embeds=embeds[:, IMG_START:],
+                attention_mask=torch.ones(1, FULL_LEN, dtype=torch.long),
+                past_key_values=past_key_values,
+                use_cache=True,
+            )
+        # Layer 0 sees the absolute positions of the chunk.
+        assert records[0].tolist() == [list(range(IMG_START, FULL_LEN))]
+    # 35 cached prefix tokens + 64 kept visual tokens + 20 suffix tokens.
+    assert _cache_lengths(out.past_key_values) == [PRUNED_LEN] * 3
+    assert model._dive_next_position_id == NEXT_POSITION
+
+    with _capture_positions(model) as records:
+        past_key_values, _ = _decode(model, out.past_key_values, steps=1)
+    assert records[0].tolist() == [[NEXT_POSITION]]
+    assert _cache_lengths(past_key_values) == [PRUNED_LEN + 1] * 3
+
+
+# --------------------------------------------------------------------------- #
+#  Defensive cache handling                                                   #
+# --------------------------------------------------------------------------- #
+def test_unexpected_layer_length_is_skipped_with_warning(caplog):
+    """Silent skips hide inconsistent caches; seen_tokens must follow layer 0."""
+    model = _build_model(uniform=True)
+    past, seq = 0, 5
+    keep = torch.tensor([0, 2, 4], dtype=torch.long)
+    cache = DynamicCache()
+    # Layer 0 has an unexpected length (10) and must be skipped, layer 1 is
+    # already at the pruned length and must not be touched either.
+    cache.update(torch.zeros(1, 1, 10, 1), torch.zeros(1, 1, 10, 1), 0)
+    cache.update(torch.zeros(1, 1, 3, 1), torch.zeros(1, 1, 3, 1), 1)
+
+    with caplog.at_level(logging.WARNING, logger=DIVE_LOGGER):
+        model._uniformize_past_key_values(cache, keep, past, seq, prune_layer=2)
+
+    assert cache.key_cache[0].shape[2] == 10, "skipped layer must be untouched"
+    assert cache.key_cache[1].shape[2] == 3
+    assert cache.seen_tokens == 10, "seen_tokens must come from layer 0, not arithmetic"
+    assert [record for record in caplog.records if "could not slice" in record.getMessage()]
 
 
 def test_legacy_tuple_cache_is_rebuilt_defensively():
@@ -359,6 +564,9 @@ def test_unsupported_cache_type_raises_clearly():
         )
 
 
+# --------------------------------------------------------------------------- #
+#  Generation smoke test                                                      #
+# --------------------------------------------------------------------------- #
 class _TinyDiveForCausalLM(GenerationMixin, torch.nn.Module):
     """Minimal LM head + ``prepare_inputs_for_generation`` for the ``generate`` smoke."""
 
@@ -369,8 +577,15 @@ class _TinyDiveForCausalLM(GenerationMixin, torch.nn.Module):
             model.config.hidden_size, model.config.vocab_size, bias=False
         )
         self.config = model.config
+        # No eos: a random tiny LM head can emit eos on the first step and stop
+        # early, which made this test flaky. Length is pinned by max_new_tokens.
         self.generation_config = GenerationConfig(
-            pad_token_id=0, eos_token_id=63, max_new_tokens=3, do_sample=False, use_cache=True
+            pad_token_id=0,
+            eos_token_id=None,
+            max_new_tokens=3,
+            min_new_tokens=3,
+            do_sample=False,
+            use_cache=True,
         )
         self.main_input_name = "input_ids"
         self.device = torch.device("cpu")
@@ -416,3 +631,19 @@ class _TinyDiveForCausalLM(GenerationMixin, torch.nn.Module):
             "past_key_values": past_key_values,
             "use_cache": True,
         }
+
+
+def test_generate_smoke_does_not_raise():
+    model = _build_model(uniform=True)
+    wrapped = _TinyDiveForCausalLM(model)
+    input_ids = torch.randint(3, 60, (1, FULL_LEN))
+    attention_mask = torch.ones_like(input_ids)
+
+    generated = wrapped.generate(
+        input_ids,
+        attention_mask=attention_mask,
+        max_new_tokens=3,
+        do_sample=False,
+    )
+    assert generated.shape == (1, FULL_LEN + 3)
+    assert generated.dtype == input_ids.dtype
